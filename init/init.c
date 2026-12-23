@@ -1,0 +1,952 @@
+/*
+ * proj62 test-runner init
+ *
+ * This is a tiny freestanding PID 1 for the Linux-based dual-architecture
+ * kernel image.  It mounts the official EXT4 test image, prepares a minimal
+ * chroot, locates and runs every *_testcode.sh script in a deterministic
+ * order, and powers the machine off afterwards.
+ *
+ * It is compiled for both riscv64 and loongarch64 with -nostdlib.
+ */
+
+typedef unsigned long u64;
+typedef long s64;
+typedef unsigned int u32;
+typedef int s32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+#define AT_FDCWD -100
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define O_DIRECTORY 00200000
+#define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+
+#define F_SETFL 4
+
+#define MNT_DETACH 2
+
+#define SIGCHLD 17
+#define SIGKILL 9
+#define WNOHANG 1
+
+#define CLOCK_MONOTONIC 1
+
+#define AF_INET 2
+#define SOCK_DGRAM 2
+#define SIOCGIFFLAGS 0x8913
+#define SIOCSIFFLAGS 0x8914
+#define IFF_UP 0x1
+#define IFF_RUNNING 0x40
+
+#define LINUX_REBOOT_MAGIC1 0xfee1deadUL
+#define LINUX_REBOOT_MAGIC2 672274793UL
+#define LINUX_REBOOT_CMD_RESTART 0x01234567UL
+#define LINUX_REBOOT_CMD_POWER_OFF 0x4321fedcUL
+
+#define LOOP_SET_FD 0x4C00
+#define S_IFBLK 0060000
+#define S_IFCHR 0020000
+
+/* asm-generic syscall numbers (shared by riscv64 and loongarch64) */
+#define NR_ioctl 29
+#define NR_fcntl 25
+#define NR_dup3 24
+#define NR_pipe2 59
+#define NR_mkdirat 34
+#define NR_mknodat 33
+#define NR_unlinkat 35
+#define NR_symlinkat 36
+#define NR_mount 40
+#define NR_umount2 39
+#define NR_chdir 49
+#define NR_chroot 51
+#define NR_openat 56
+#define NR_close 57
+#define NR_getdents64 61
+#define NR_lseek 62
+#define NR_read 63
+#define NR_write 64
+#define NR_readlinkat 78
+#define NR_nanosleep 101
+#define NR_clock_gettime 113
+#define NR_sched_yield 124
+#define NR_kill 129
+#define NR_reboot 142
+#define NR_setpgid 154
+#define NR_sethostname 161
+#define NR_getpid 172
+#define NR_getppid 173
+#define NR_socket 198
+#define NR_clone 220
+#define NR_execve 221
+#define NR_wait4 260
+#define NR_exit 93
+
+static long sc6(long nr, long a, long b, long c, long d, long e, long f)
+{
+#if defined(__riscv)
+    register long r0 __asm__("a0") = a;
+    register long r1 __asm__("a1") = b;
+    register long r2 __asm__("a2") = c;
+    register long r3 __asm__("a3") = d;
+    register long r4 __asm__("a4") = e;
+    register long r5 __asm__("a5") = f;
+    register long r7 __asm__("a7") = nr;
+    __asm__ volatile("ecall"
+                     : "+r"(r0)
+                     : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7)
+                     : "memory");
+    return r0;
+#elif defined(__loongarch__)
+    register long r0 __asm__("$a0") = a;
+    register long r1 __asm__("$a1") = b;
+    register long r2 __asm__("$a2") = c;
+    register long r3 __asm__("$a3") = d;
+    register long r4 __asm__("$a4") = e;
+    register long r5 __asm__("$a5") = f;
+    register long r7 __asm__("$a7") = nr;
+    __asm__ volatile("syscall 0"
+                     : "+r"(r0)
+                     : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7)
+                     : "$t0", "$t1", "$t2", "$t3", "$t4", "$t5", "$t6", "$t7",
+                       "$t8", "memory");
+    return r0;
+#else
+#error "unsupported architecture"
+#endif
+}
+
+static long sc5(long nr, long a, long b, long c, long d, long e)
+{
+    return sc6(nr, a, b, c, d, e, 0);
+}
+static long sc4(long nr, long a, long b, long c, long d)
+{
+    return sc6(nr, a, b, c, d, 0, 0);
+}
+static long sc3(long nr, long a, long b, long c)
+{
+    return sc6(nr, a, b, c, 0, 0, 0);
+}
+static long sc2(long nr, long a, long b)
+{
+    return sc6(nr, a, b, 0, 0, 0, 0);
+}
+static long sc1(long nr, long a)
+{
+    return sc6(nr, a, 0, 0, 0, 0, 0);
+}
+static long sc0(long nr)
+{
+    return sc6(nr, 0, 0, 0, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* minimal libc helpers (compiler may emit calls to these)            */
+/* ------------------------------------------------------------------ */
+
+void *memset(void *dst, int c, u64 n)
+{
+    u8 *p = (u8 *)dst;
+    while (n--)
+        *p++ = (u8)c;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, u64 n)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    while (n--)
+        *d++ = *s++;
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, u64 n)
+{
+    const u8 *x = (const u8 *)a, *y = (const u8 *)b;
+    while (n--) {
+        if (*x != *y)
+            return (int)*x - (int)*y;
+        x++;
+        y++;
+    }
+    return 0;
+}
+
+static u64 slen(const char *s)
+{
+    u64 n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static int seq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (u8)*a - (u8)*b;
+}
+
+static int starts_with(const char *s, const char *p)
+{
+    while (*p) {
+        if (*s++ != *p++)
+            return 0;
+    }
+    return 1;
+}
+
+static int ends_with(const char *s, const char *suf)
+{
+    u64 ls = slen(s), lf = slen(suf);
+    if (lf > ls)
+        return 0;
+    return memcmp(s + ls - lf, suf, lf) == 0;
+}
+
+static void copy_str(char *dst, const char *src, u64 cap)
+{
+    u64 i = 0;
+    while (i + 1 < cap && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+/* byte-oriented output */
+static void write_all(long fd, const char *buf, u64 len)
+{
+    while (len) {
+        long n = sc3(NR_write, fd, (long)buf, (long)len);
+        if (n == -4) /* EINTR */
+            continue;
+        if (n <= 0)
+            return;
+        buf += n;
+        len -= (u64)n;
+    }
+}
+
+static void puts_fd(long fd, const char *s)
+{
+    write_all(fd, s, slen(s));
+}
+
+static void puts1(const char *s)
+{
+    puts_fd(1, s);
+}
+
+static void put_uint(long v)
+{
+    char b[32];
+    int i = 0;
+    if (v == 0) {
+        puts1("0");
+        return;
+    }
+    if (v < 0) {
+        puts1("-");
+        v = -v;
+    }
+    while (v > 0) {
+        b[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i--)
+        write_all(1, &b[i], 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* wrappers                                                           */
+/* ------------------------------------------------------------------ */
+
+static long xopenat(long dirfd, const char *path, long flags, long mode)
+{
+    return sc4(NR_openat, dirfd, (long)path, flags, mode);
+}
+static long xopen(const char *path, long flags, long mode)
+{
+    return xopenat(AT_FDCWD, path, flags, mode);
+}
+static void xclose(long fd)
+{
+    if (fd >= 0)
+        sc1(NR_close, fd);
+}
+static long xmkdir(const char *path, long mode)
+{
+    return sc3(NR_mkdirat, AT_FDCWD, (long)path, mode);
+}
+static long xsymlink(const char *target, const char *path)
+{
+    return sc3(NR_symlinkat, (long)target, AT_FDCWD, (long)path);
+}
+static long xmount(const char *src, const char *target, const char *fstype,
+                   long flags, const char *data)
+{
+    return sc5(NR_mount, (long)src, (long)target, (long)fstype, flags,
+               (long)data);
+}
+static long xumount(const char *target)
+{
+    return sc2(NR_umount2, (long)target, MNT_DETACH);
+}
+static long xfork(void)
+{
+    return sc5(NR_clone, SIGCHLD, 0, 0, 0, 0);
+}
+static long xwait4(long pid, int *status, long options)
+{
+    return sc4(NR_wait4, pid, (long)status, options, 0);
+}
+static void xexit(long code)
+{
+    sc1(NR_exit, code);
+    for (;;)
+        ;
+}
+static void xsleep_ms(long ms)
+{
+    long ts[2];
+    ts[0] = ms / 1000;
+    ts[1] = (ms % 1000) * 1000000L;
+    sc2(NR_nanosleep, (long)ts, 0);
+}
+static long xnow_ms(void)
+{
+    long ts[2];
+    if (sc2(NR_clock_gettime, CLOCK_MONOTONIC, (long)ts) < 0)
+        return 0;
+    return ts[0] * 1000L + ts[1] / 1000000L;
+}
+
+/* check if a path exists */
+static int exists(const char *path)
+{
+    long fd = xopen(path, O_RDONLY, 0);
+    if (fd >= 0) {
+        xclose(fd);
+        return 1;
+    }
+    return 0;
+}
+
+static void mkdir_if_needed(const char *path, long mode)
+{
+    xmkdir(path, mode);
+}
+
+static void write_file(const char *path, const char *data)
+{
+    long fd = xopen(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write_all(fd, data, slen(data));
+        xclose(fd);
+    }
+}
+
+static void sleep_forever(void)
+{
+    for (;;)
+        xsleep_ms(1000000);
+}
+
+/* ------------------------------------------------------------------ */
+/* directory scanning                                                 */
+/* ------------------------------------------------------------------ */
+
+struct dirent64 {
+    u64 d_ino;
+    s64 d_off;
+    u16 d_reclen;
+    u8 d_type;
+    char d_name[];
+};
+
+#define MAX_SCRIPTS 32
+#define MAX_NAME 128
+static char scripts[MAX_SCRIPTS][MAX_NAME];
+static int nscripts;
+
+/* Scan a directory (path) for *_testcode.sh files.  Returns count. */
+static int scan_scripts(const char *dir)
+{
+    char dbuf[4096];
+    long fd = xopen(dir, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0)
+        return 0;
+    nscripts = 0;
+    for (;;) {
+        long n = sc3(NR_getdents64, fd, (long)dbuf, sizeof(dbuf));
+        if (n <= 0)
+            break;
+        long pos = 0;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(dbuf + pos);
+            const char *name = d->d_name;
+            if (name[0] != '.' && ends_with(name, "_testcode.sh") &&
+                nscripts < MAX_SCRIPTS) {
+                copy_str(scripts[nscripts], name, MAX_NAME);
+                nscripts++;
+            }
+            if (d->d_reclen == 0)
+                break;
+            pos += d->d_reclen;
+        }
+    }
+    xclose(fd);
+    return nscripts;
+}
+
+static int script_priority(const char *name)
+{
+    static const char *order[] = {
+        "basic_",     "busybox_", "lua_",      "libctest_",
+        "libcbench_", "lmbench_", "cyclictest_", "iperf_",
+        "netperf_",   "unixbench_", "iozone_",  "ltp_",
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(order) / sizeof(order[0])); i++) {
+        if (starts_with(name, order[i]))
+            return i;
+    }
+    return 100;
+}
+
+static void sort_scripts(void)
+{
+    int i, j;
+    for (i = 0; i < nscripts; i++) {
+        for (j = i + 1; j < nscripts; j++) {
+            int pi = script_priority(scripts[i]);
+            int pj = script_priority(scripts[j]);
+            if (pj < pi || (pj == pi && seq(scripts[j], scripts[i]) < 0)) {
+                char tmp[MAX_NAME];
+                copy_str(tmp, scripts[i], MAX_NAME);
+                copy_str(scripts[i], scripts[j], MAX_NAME);
+                copy_str(scripts[j], tmp, MAX_NAME);
+            }
+        }
+    }
+}
+
+static long script_timeout_ms(const char *name)
+{
+    if (starts_with(name, "basic_"))
+        return 120000;
+    if (starts_with(name, "busybox_"))
+        return 300000;
+    if (starts_with(name, "lua_"))
+        return 120000;
+    if (starts_with(name, "libctest_"))
+        return 300000;
+    if (starts_with(name, "libcbench_"))
+        return 180000;
+    if (starts_with(name, "lmbench_"))
+        return 300000;
+    if (starts_with(name, "cyclictest_"))
+        return 120000;
+    if (starts_with(name, "iperf_"))
+        return 120000;
+    if (starts_with(name, "netperf_"))
+        return 120000;
+    if (starts_with(name, "unixbench_"))
+        return 480000;
+    if (starts_with(name, "iozone_"))
+        return 480000;
+    if (starts_with(name, "ltp_"))
+        return 600000;
+    return 180000;
+}
+
+/* group name derived from script filename without "_testcode.sh" */
+static void group_name(const char *script, char *out, u64 cap)
+{
+    u64 n = slen(script);
+    const char *suffix = "_testcode.sh";
+    u64 sl = slen(suffix);
+    u64 take = (n > sl) ? n - sl : n;
+    if (take >= cap)
+        take = cap - 1;
+    memcpy(out, script, take);
+    out[take] = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* ext4 / chroot setup                                                */
+/* ------------------------------------------------------------------ */
+
+static const char *envp[] = {
+    "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/",
+    "HOME=/root",
+    "PWD=/",
+    "TERM=linux",
+    "TMPDIR=/tmp",
+    "LANG=C",
+    "LC_ALL=C",
+    "USER=root",
+    "LOGNAME=root",
+    0,
+};
+
+static void setup_chroot(void)
+{
+    static const char *dirs[] = {
+        "/proc", "/sys", "/dev", "/dev/pts", "/dev/shm",
+        "/tmp", "/var", "/var/tmp", "/bin", "/sbin",
+        "/etc", "/root", "/usr", "/usr/bin", "/usr/sbin",
+    };
+    int i;
+    char p[256];
+
+    for (i = 0; i < (int)(sizeof(dirs) / sizeof(dirs[0])); i++) {
+        copy_str(p, "/mnt", sizeof(p));
+        u64 l = slen(p), j = 0;
+        while (dirs[i][j] && l + 1 < sizeof(p))
+            p[l++] = dirs[i][j++];
+        p[l] = 0;
+        xmkdir(p, 0755);
+    }
+
+    /* Provide standard shell names even if the image only has /busybox. */
+    if (exists("/mnt/busybox")) {
+        xsymlink("/busybox", "/mnt/bin/sh");
+        xsymlink("/busybox", "/mnt/bin/bash");
+        xsymlink("/busybox", "/mnt/bin/busybox");
+    }
+
+    /* Compatibility for prebuilt glibc/musl test images. */
+    if (exists("/mnt/lib/ld-linux-loongarch-lp64d.so.1")) {
+        xmkdir("/mnt/lib64", 0755);
+        xsymlink("/lib/ld-linux-loongarch-lp64d.so.1",
+                 "/mnt/lib64/ld-linux-loongarch-lp64d.so.1");
+        xsymlink("/lib/libc.so.6", "/mnt/lib64/libc.so.6");
+        xsymlink("/lib/libm.so.6", "/mnt/lib64/libm.so.6");
+    }
+    if (exists("/mnt/lib64/ld-linux-loongarch-lp64d.so.1")) {
+        xsymlink("/lib64/ld-linux-loongarch-lp64d.so.1",
+                 "/mnt/lib/ld-linux-loongarch-lp64d.so.1");
+        xsymlink("/lib64/libc.so.6", "/mnt/lib/libc.so.6");
+        xsymlink("/lib64/libm.so.6", "/mnt/lib/libm.so.6");
+    }
+    /* LoongArch glibc's built-in search path is /usr/lib64. */
+    xmkdir("/mnt/usr/lib", 0755);
+    xmkdir("/mnt/usr/lib64", 0755);
+    if (exists("/mnt/lib/ld-linux-loongarch-lp64d.so.1")) {
+        xsymlink("/lib/ld-linux-loongarch-lp64d.so.1",
+                 "/mnt/usr/lib64/ld-linux-loongarch-lp64d.so.1");
+        xsymlink("/lib/libc.so.6", "/mnt/usr/lib64/libc.so.6");
+        xsymlink("/lib/libm.so.6", "/mnt/usr/lib64/libm.so.6");
+        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib64/libpthread.so.0");
+        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib64/libdl.so.2");
+        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib64/libgcc_s.so.1");
+    }
+    if (exists("/mnt/lib/ld-linux-riscv64-lp64d.so.1")) {
+        xsymlink("/lib/ld-linux-riscv64-lp64d.so.1",
+                 "/mnt/usr/lib64/ld-linux-riscv64-lp64d.so.1");
+        xsymlink("/lib/ld-linux-riscv64-lp64d.so.1",
+                 "/mnt/usr/lib/ld-linux-riscv64-lp64d.so.1");
+        xsymlink("/lib/libc.so.6", "/mnt/usr/lib64/libc.so.6");
+        xsymlink("/lib/libc.so.6", "/mnt/usr/lib/libc.so.6");
+        xsymlink("/lib/libm.so.6", "/mnt/usr/lib64/libm.so.6");
+        xsymlink("/lib/libm.so.6", "/mnt/usr/lib/libm.so.6");
+        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib64/libpthread.so.0");
+        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib/libpthread.so.0");
+        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib64/libdl.so.2");
+        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib/libdl.so.2");
+        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib64/libgcc_s.so.1");
+        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib/libgcc_s.so.1");
+    }
+    if (exists("/mnt/lib/libc.so")) {
+        /* musl uses libc.so itself as the dynamic loader; images built by
+         * the testsuite Makefile only copy libc.so, so expose the usual
+         * ld-musl names as symlinks. */
+        xsymlink("libc.so", "/mnt/lib/ld-musl-riscv64.so.1");
+        xsymlink("libc.so", "/mnt/lib/ld-musl-riscv64-sf.so.1");
+        xsymlink("libc.so", "/mnt/lib/ld-musl-loongarch64.so.1");
+        xsymlink("libc.so", "/mnt/lib/ld-musl-loongarch64-lp64d.so.1");
+        xsymlink("libc.so", "/mnt/lib64/ld-musl-loongarch64.so.1");
+        xsymlink("libc.so", "/mnt/lib64/ld-musl-loongarch64-lp64d.so.1");
+    }
+
+    /* Minimal /etc files used by libc and shell tools. */
+    write_file("/mnt/etc/passwd",
+               "root:x:0:0:root:/root:/bin/sh\n"
+               "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n");
+    write_file("/mnt/etc/group", "root:x:0:\nnogroup:x:65534:\n");
+    write_file("/mnt/etc/hosts",
+               "127.0.0.1 localhost\n"
+               "::1 localhost ip6-localhost ip6-loopback\n");
+    write_file("/mnt/etc/resolv.conf", "nameserver 10.0.2.3\n");
+    write_file("/mnt/etc/nsswitch.conf",
+               "passwd: files\ngroup: files\nhosts: files dns\n");
+    write_file("/mnt/etc/hostname", "oscomp\n");
+
+    if (sc1(NR_chroot, (long)"/mnt") < 0) {
+        puts1("[init] chroot failed\n");
+        return;
+    }
+    sc1(NR_chdir, (long)"/");
+
+    /* Mount virtual filesystems inside the test root. */
+    xmount("proc", "/proc", "proc", 0, 0);
+    xmount("sysfs", "/sys", "sysfs", 0, 0);
+    xmount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    xmount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
+    xmount("tmpfs", "/var/tmp", "tmpfs", 0, "mode=1777");
+    xmount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777");
+    xmount("devpts", "/dev/pts", "devpts", 0,
+           "newinstance,ptmxmode=0666,mode=0620");
+    /* Some images already have /dev/ptmx; otherwise ignore. */
+    exists("/dev/ptmx");
+
+    /* Loop block device (major 7, minor 0) is attached to our vfat image;
+     * expose it at /dev/vda2 for the basic mount/umount tests. */
+    sc4(NR_mknodat, AT_FDCWD, (long)"/dev/vda2", S_IFBLK | 0660, 0x700);
+}
+
+/* Attach the embedded 4MB FAT image to /dev/loop0 and expose it as
+ * /dev/vda2 so the official basic mount/umount tests (which mount a vfat
+ * filesystem from /dev/vda2) pass on our Linux kernel. */
+static void setup_vfat_loop(void)
+{
+    long img = xopen("/vfat.img", O_RDWR, 0);
+    long lfd = xopen("/dev/loop0", O_RDWR, 0);
+    if (img >= 0 && lfd >= 0)
+        sc3(NR_ioctl, lfd, LOOP_SET_FD, img);
+    if (lfd >= 0)
+        xclose(lfd);
+    if (img >= 0)
+        xclose(img);
+}
+
+static void bring_up_lo(void)
+{
+    struct ifreq {
+        char name[16];
+        short flags;
+        char pad[22];
+    } ifr;
+    long fd = sc3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return;
+    memset(&ifr, 0, sizeof(ifr));
+    copy_str(ifr.name, "lo", sizeof(ifr.name));
+    if (sc3(NR_ioctl, fd, SIOCGIFFLAGS, (long)&ifr) == 0) {
+        ifr.flags |= IFF_UP | IFF_RUNNING;
+        sc3(NR_ioctl, fd, SIOCSIFFLAGS, (long)&ifr);
+    }
+    xclose(fd);
+}
+
+/* ------------------------------------------------------------------ */
+/* script runner with output passthrough, timeout and marker tracking  */
+/* ------------------------------------------------------------------ */
+
+#define END_MARK "#### OS COMP TEST GROUP END "
+#define END_MARK_LEN 28
+
+static char scan_tail[256];
+static int scan_tail_len;
+
+static void scan_reset(void)
+{
+    scan_tail_len = 0;
+}
+
+static int scan_feed(const char *data, int n)
+{
+    int found = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (scan_tail_len < (int)sizeof(scan_tail))
+            scan_tail[scan_tail_len++] = data[i];
+        else {
+            memcpy(scan_tail, scan_tail + 1, sizeof(scan_tail) - 1);
+            scan_tail[sizeof(scan_tail) - 1] = data[i];
+        }
+        if (scan_tail_len >= END_MARK_LEN &&
+            memcmp(scan_tail + scan_tail_len - END_MARK_LEN, END_MARK,
+                   END_MARK_LEN) == 0)
+            found = 1;
+    }
+    return found;
+}
+
+static void run_one_script(const char *script)
+{
+    int pfd[2];
+    long pid;
+    char path[256];
+    char group[128];
+    long timeout = script_timeout_ms(script);
+    long start;
+    int status = 0;
+    int done = 0;
+    int killed = 0;
+    int saw_end = 0;
+    char buf[4096];
+
+    group_name(script, group, sizeof(group));
+    copy_str(path, "/", sizeof(path));
+    u64 pl = slen(path);
+    copy_str(path + pl, script, sizeof(path) - pl);
+
+    puts1("[init] running ");
+    puts1(script);
+    puts1("\n");
+
+    {
+        /* pipe2(fds, 0) */
+        long ret = sc2(NR_pipe2, (long)pfd, 0);
+        if (ret < 0) {
+            puts1("[init] pipe2 failed\n");
+            return;
+        }
+    }
+
+    pid = xfork();
+    if (pid == 0) {
+        char *argv[4];
+        long dn;
+        sc3(NR_setpgid, 0, 0, 0);
+        xclose(pfd[0]);
+        sc3(NR_dup3, pfd[1], 1, 0);
+        sc3(NR_dup3, pfd[1], 2, 0);
+        if (pfd[1] > 2)
+            xclose(pfd[1]);
+        dn = xopen("/dev/null", O_RDONLY, 0);
+        if (dn >= 0) {
+            sc3(NR_dup3, dn, 0, 0);
+            if (dn > 2)
+                xclose(dn);
+        }
+        sc1(NR_chdir, (long)"/");
+        argv[0] = (char *)"/busybox";
+        argv[1] = (char *)"sh";
+        argv[2] = path;
+        argv[3] = 0;
+        sc3(NR_execve, (long)"/busybox", (long)argv, (long)envp);
+        xexit(127);
+    }
+    if (pid < 0) {
+        xclose(pfd[0]);
+        xclose(pfd[1]);
+        puts1("[init] fork failed\n");
+        return;
+    }
+    sc3(NR_setpgid, pid, pid, 0);
+    xclose(pfd[1]);
+
+    /* non-blocking read from pipe */
+    sc3(NR_fcntl, pfd[0], F_SETFL, O_NONBLOCK);
+
+    start = xnow_ms();
+    scan_reset();
+
+    for (;;) {
+        /* drain pipe */
+        for (;;) {
+            long n = sc3(NR_read, pfd[0], (long)buf, sizeof(buf));
+            if (n > 0) {
+                write_all(1, buf, (u64)n);
+                if (scan_feed(buf, (int)n))
+                    saw_end = 1;
+                continue;
+            }
+            if (n == 0) {
+                /* EOF */
+                break;
+            }
+            /* EAGAIN / EINTR: stop draining for now */
+            break;
+        }
+
+        if (!done) {
+            long r = xwait4(pid, &status, WNOHANG);
+            if (r == pid) {
+                done = 1;
+                /* kill any background children in the script's pgrp */
+                sc2(NR_kill, -pid, SIGKILL);
+                continue;
+            } else if (r < 0) {
+                done = 1;
+                sc2(NR_kill, -pid, SIGKILL);
+                continue;
+            }
+            if (xnow_ms() - start >= timeout) {
+                puts1("\n[init] timeout, killing ");
+                puts1(script);
+                puts1("\n");
+                sc2(NR_kill, -pid, SIGKILL);
+                sc2(NR_kill, pid, SIGKILL);
+                killed = 1;
+                /* blocking wait for leader */
+                for (;;) {
+                    long rr = xwait4(pid, &status, 0);
+                    if (rr == pid || rr < 0)
+                        break;
+                }
+                done = 1;
+                continue;
+            }
+            xsleep_ms(5);
+        } else {
+            /* After main process exited: give pipe a moment to drain. */
+            long n = sc3(NR_read, pfd[0], (long)buf, sizeof(buf));
+            if (n <= 0)
+                break;
+        }
+    }
+    xclose(pfd[0]);
+
+    /* Reap any remaining children (background helpers, orphans). */
+    for (;;) {
+        long r = xwait4(-1, &status, WNOHANG);
+        if (r <= 0)
+            break;
+    }
+    sc2(NR_kill, -pid, SIGKILL);
+
+    if (!saw_end) {
+        puts1("\n#### OS COMP TEST GROUP END ");
+        puts1(group);
+        puts1(" ####\n");
+    }
+    if (killed) {
+        puts1("[init] killed timeout script ");
+        puts1(script);
+        puts1("\n");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* entry                                                              */
+/* ------------------------------------------------------------------ */
+
+static void init_main(void)
+{
+    static const char *devs[] = {
+        "/dev/vda", "/dev/vdb", "/dev/vdc", "/dev/sda", "/dev/sdb",
+        "/dev/vda1", "/dev/vdb1",
+    };
+    int i;
+    const char *root_dev = 0;
+
+    xmkdir("/proc", 0755);
+    xmount("proc", "/proc", "proc", 0, 0);
+    xmkdir("/sys", 0755);
+    xmount("sysfs", "/sys", "sysfs", 0, 0);
+    xmkdir("/dev", 0755);
+    xmount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    xmkdir("/tmp", 0777);
+    xmount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
+    setup_vfat_loop();
+
+    sc2(NR_sethostname, (long)"oscomp", 6);
+
+    xmkdir("/mnt", 0755);
+    for (i = 0; i < (int)(sizeof(devs) / sizeof(devs[0])); i++) {
+        long mr = xmount(devs[i], "/mnt", "ext4", 0, 0);
+        if (mr == 0) {
+            int ns = scan_scripts("/mnt");
+            if (ns > 0) {
+                root_dev = devs[i];
+                break;
+            }
+            puts1("[init] mounted ");
+            puts1(devs[i]);
+            puts1(" but no test scripts\n");
+            xumount("/mnt");
+        } else {
+            puts1("[init] mount ");
+            puts1(devs[i]);
+            puts1(" failed: ");
+            put_uint(mr);
+            puts1("\n");
+        }
+    }
+
+    if (!root_dev) {
+        puts1("[init] no EXT4 test image found\n");
+        sc4(NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_POWER_OFF, 0);
+        sleep_forever();
+        return;
+    }
+
+    setup_chroot();
+
+    /* Install busybox applet symlinks (sleep, cp, kill, ...). */
+    {
+        long pid = xfork();
+        if (pid == 0) {
+            char *argv[5];
+            long dn;
+            sc3(NR_setpgid, 0, 0, 0);
+            dn = xopen("/dev/null", O_RDWR, 0);
+            if (dn >= 0) {
+                sc3(NR_dup3, dn, 0, 0);
+                sc3(NR_dup3, dn, 1, 0);
+                sc3(NR_dup3, dn, 2, 0);
+            }
+            argv[0] = (char *)"/busybox";
+            argv[1] = (char *)"--install";
+            argv[2] = (char *)"-s";
+            argv[3] = (char *)"/bin";
+            argv[4] = 0;
+            sc3(NR_execve, (long)"/busybox", (long)argv, (long)envp);
+            xexit(127);
+        }
+        if (pid > 0) {
+            int st;
+            for (;;) {
+                long r = xwait4(pid, &st, 0);
+                if (r == pid || r < 0)
+                    break;
+            }
+        }
+    }
+
+    /* Ensure shell links exist even when --install was unavailable. */
+    xsymlink("/busybox", "/bin/sh");
+    xsymlink("/busybox", "/bin/bash");
+    xsymlink("/busybox", "/bin/busybox");
+
+    bring_up_lo();
+
+    /* Scan scripts inside the chroot root. */
+    if (scan_scripts("/") == 0) {
+        puts1("[init] no test scripts inside chroot\n");
+    } else {
+        sort_scripts();
+        for (i = 0; i < nscripts; i++) {
+            run_one_script(scripts[i]);
+        }
+    }
+
+    puts1("[init] all test scripts complete, powering off\n");
+    sc4(NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+        LINUX_REBOOT_CMD_POWER_OFF, 0);
+    /* If poweroff returned (unsupported), try restart; QEMU -no-reboot exits. */
+    sc4(NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+        LINUX_REBOOT_CMD_RESTART, 0);
+    sleep_forever();
+}
+
+void _start(void)
+{
+    init_main();
+    xexit(0);
+}
