@@ -1,0 +1,16 @@
+--- a/arch/loongarch/kernel/setup.c
++++ b/arch/loongarch/kernel/setup.c
+@@ -294,6 +294,13 @@ static void __init fdt_setup(void)
+ 	else
+ 		fdt_pointer = efi_fdt_pointer(); /* Fallback to firmware dtb */
+ 
++	/*
++	 * QEMU loongarch virt direct kernel boot places the device tree at
++	 * physical address 1 MiB, without passing EFI or ACPI tables.
++	 */
++	if (!fdt_pointer || fdt_check_header(fdt_pointer))
++		fdt_pointer = (void *)__va(0x100000UL);
++
+ 	if (!fdt_pointer || fdt_check_header(fdt_pointer))
+ 		return;
+ 
