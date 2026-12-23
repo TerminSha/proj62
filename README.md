@@ -36,6 +36,9 @@
 ├── docs/
 │   ├── design.md               # 内核设计文档（架构、功能、问题与解决、来源与增量）
 │   ├── test-results.md         # 双平台测试结果与性能数据
+│   ├── proj62-competition-info.md # 赛题页面完整信息整理
+│   ├── handoff.md              # 项目交接说明与未完成事项
+│   ├── slides.md               # 进展汇报幻灯片提纲
 │   └── ai-disclosure.md        # AI 辅助开发披露
 ├── kernel-rv                   # 预构建的内核 ELF（RISC-V64）
 └── kernel-la                   # 预构建的内核 ELF（LoongArch64）
