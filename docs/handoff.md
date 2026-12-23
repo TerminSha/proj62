@@ -2,7 +2,7 @@
 
 > 交接对象：负责继续完善 proj62 赛题提交的后续开发者
 > 远程仓库：<https://github.com/TerminSha/proj62>
-> 本地目录：`/home/Azure/Projects/Homework/OS`
+> 本地项目根目录：`OS/`（当前仓库目录）
 
 ## 1. 当前已完成内容
 
@@ -175,7 +175,7 @@
 ## 4. 快速上手命令
 
 ```bash
-cd /home/Azure/Projects/Homework/OS
+cd <项目根目录，即本仓库>
 make all        # 使用仓库预构建 kernel-rv/kernel-la（快速通过）
 make rebuild    # 从分卷源码重新构建双架构内核（需要交叉工具链与内核依赖）
 ```
