@@ -276,11 +276,12 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
 | 22 | bw_mmap_rd mmap_only | 7233.32 | 10098.80 | 10565.84 | 10207.34 |
 | 23 | bw_mmap_rd open2close | 993.58 | 1014.00 | 2046.54 | 1775.20 |
 | 24 | lat_ctx 96 procs (us) | 91.99 | 94.37 | 49.57 | 53.87 |
-- **ltp**：官方 runner 会运行辅助程序 `cgroup_fj_proc` 无限等待 SIGUSR1，
-  且 `cpuctl_def_task01` 在参数无效时会 `kill(0, SIGUSR1)` 误杀 runner；
+- **ltp（此前 20 分钟上限旧构建的参考长跑记录；最终分阶段/清理版见 4.4 节）**：
+  官方 runner 会运行辅助程序 `cgroup_fj_proc` 无限等待 SIGUSR1，且
+  `cpuctl_def_task01` 在参数无效时会 `kill(0, SIGUSR1)` 误杀 runner；
   init 已替换为等价限时 runner（在 `ltp/testcases/bin` 运行、设置 PATH、
   `timeout -s KILL 8 setsid` 每测例独立会话运行），可越过上述卡死继续遍历。
-  最终内核每组 20 分钟超时（超时后按 `-glibc`/`-musl` 补打 END）：
+  旧构建每组 20 分钟超时（超时后按 `-glibc`/`-musl` 补打 END）：
   - RISC-V glibc：执行 2020 个文件（909 个返回 0），到 1200s 超时并补打 END；
   - LoongArch glibc：执行 798 个文件（318 个返回 0），到 1200s 超时并补打 END；
   - RISC-V musl：执行 377 个文件（161 个返回 0）后，LTP 测例累积的后台进程
@@ -292,6 +293,31 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   原始 `testcases/bin` 共约 2844 个文件，包含大量本机不支持的控制器/命名空间
   测试，单组 20 分钟内无法全部跑完；限时 runner 已有效避免官方脚本的永久
   卡死并保持 `RUN/FAIL LTP CASE` 与 END 标记格式。
+
+### 4.4 分阶段调度与 LTP runner 最终回归（2026-12-24 晚）
+
+- **合成镜像验证阶段顺序**：构造含 `/glibc`、`/musl` 两套根和
+  basic/unixbench/iozone/lmbench/ltp 标记脚本的镜像，最终内核输出顺序严格为：
+  `phase quick` → glibc basic、musl basic → `phase unixbench` → glibc/musl →
+  `phase iozone` → glibc/musl → `phase lmbench` → glibc/musl → `phase ltp` →
+  glibc/musl；全部 END 标记完整、自动 poweroff、退出码 0。
+- **LTP 清理/跳过合成验证**：构造 20 个各启动一个 `sleep 1000 &` 残留进程的
+  伪 LTP 测例 + `leapsec01` + `z_check`。最终 runner 在第 20 个测例后执行清理，
+  `z_check` 输出 `NO_LEFTOVER`；`leapsec01` 输出 `SKIP LTP CASE` 且未执行；
+  END 完整、正常关机。
+- **官方筛选镜像最终内核实测（双架构）**：采用阶段式调度复跑轻量 8 组 ×
+  `/glibc`+`/musl`，RISC-V 与 LoongArch 均退出码 0、`reboot: Power down`：
+  basic 32/32 程序运行；busybox 0 fail；lua 9/9；libctest glibc 181/182 个
+  `Pass!`、musl 217 个；libcbench 54 行；cyclictest glibc 4/4、RISC-V musl
+  4/4、LoongArch musl 因官方 stub 为 0/4；iperf 6/6；netperf 5/5 且无警告。
+- **官方镜像真实 LTP 5 分钟超时实测（最终内核，过滤仅保留 `/glibc/ltp`）**：
+  - RISC-V：执行 554 个文件（246 个返回 0），300s 超时后 init 杀进程组并补打
+    `END ltp-glibc`，无 OOM，正常 `reboot: Power down`，退出码 0；
+  - LoongArch：执行 260 个文件（89 个返回 0），300s 超时补打 END，无 OOM，
+    正常 poweroff，退出码 0。
+  - 相比此前 20 分钟上限的旧构建（RV musl 累积进程 OOM、LA leapsec01 附近
+    RCU stall/poweroff 挂起），每 20 个测例清理残留进程与跳过 `leapsec01*`
+    后短长跑已稳定结束；LTP 单组上限 5 分钟换取可预测的总运行时间。
 
 ## 5. 双平台对比与性能数据
 
@@ -337,6 +363,7 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
    构建，使用 `Dockerfile` 或按 README 安装依赖后执行 `make rebuild`。
    Docker 镜像已实测构建成功（QEMU 9.2.1 从源码编译，最终镜像 2.29GB），
    容器内 `make all` 与干净 `make rebuild` 均返回 0。
-7. LTP 测试集较大且部分用例会遗留后台进程或修改系统时间；2GB 客机/长跑时
-   可能出现 OOM 或 `leapsec01` 附近 RCU stall 告警（本轮实测见 4.3 节），
-   属于官方 LTP 用例与 TCG 环境的限制，非自动评测轻量组的内核功能缺陷。
+7. LTP 原始 `testcases/bin` 约 2844 个文件且部分用例会遗留后台进程或修改
+   系统时间；最终 runner 已增加每 20 个测例清理残留进程并跳过 `leapsec01*`，
+   并把单组超时压缩到 5 分钟以控制总时长，因此只能覆盖部分 LTP 文件；如需
+   完整 LTP 回归应单独放宽 LTP 超时/内存并逐组运行。

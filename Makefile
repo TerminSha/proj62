@@ -29,8 +29,12 @@ LA_PREFIX ?= $(shell \
     echo /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/loongarch64-linux-gnu-; \
   elif [ -x /opt/gcc-13.2.0-loongarch64-linux-gnu-nw/bin/loongarch64-linux-gnu-gcc ]; then \
     echo /opt/gcc-13.2.0-loongarch64-linux-gnu-nw/bin/loongarch64-linux-gnu-; \
+  elif [ -x /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/loongarch64-linux-gnu-gcc ]; then \
+    echo /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/loongarch64-linux-gnu-; \
   elif [ -x $(HOME)/tools/loongarch/gcc-13.2.0-loongarch64-linux-gnu-nw/bin/loongarch64-linux-gnu-gcc ]; then \
     echo $(HOME)/tools/loongarch/gcc-13.2.0-loongarch64-linux-gnu-nw/bin/loongarch64-linux-gnu-; \
+  elif [ -x $(HOME)/tools/loongarch/gcc-13.2.0-loongarch64-linux-gnu/bin/loongarch64-linux-gnu-gcc ]; then \
+    echo $(HOME)/tools/loongarch/gcc-13.2.0-loongarch64-linux-gnu/bin/loongarch64-linux-gnu-; \
   else \
     echo loongarch64-linux-gnu-; \
   fi)

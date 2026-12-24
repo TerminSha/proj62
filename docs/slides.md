@@ -16,8 +16,8 @@
 - 挂载 proc/sys/devtmpfs/tmpfs/devpts，探测 ext4 测试盘（自动避开可选 disk.img）
 - chroot、最小 /etc 与 /bin、busybox applet 安装、loopback + 非回环接口 IPv4 配置
 - 递归修正脚本权限/补 shebang；内嵌 libgcc_s；补 musl/glibc 加载器链接与 musl basic 所需 glibc 库
-- 自动发现测试根（根目录或官方 `/musl`、`/glibc` 子目录），worker chroot 后按优先级运行 `*_testcode.sh`
-- LTP 使用限时 runner（避免辅助程序 cgroup_fj_proc 卡死）
+- 自动发现测试根（根目录或官方 `/musl`、`/glibc` 子目录），按阶段跨根执行：双根先跑完轻量 8 组，再依次 unixbench/iozone/lmbench/ltp
+- LTP 使用限时 runner（避免辅助程序 cgroup_fj_proc 卡死），每 20 个测例清理残留进程并跳过 leapsec01
 - pipe 实时转发输出、检测 END 标记、按组超时、进程组清理、失败补打 END
 - 结束时 poweroff / restart，保证 QEMU 自动退出
 

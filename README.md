@@ -154,19 +154,24 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 2 \
    10.0.2.15/24（解决 glibc `getaddrinfo(AI_ADDRCONFIG)` 下 netperf 无法解析
    127.0.0.1 的问题）；同时把内置的 4MB 空白 FAT 镜像通过 loop0 暴露为
    `/dev/vda2`，使 basic 测例中的 mount/umount（vfat）能够通过；
-5. 在测试根内扫描所有 `*_testcode.sh`，按优先级串行运行：
-   先 basic、busybox、lua、libctest、libcbench、lmbench、cyclictest、
-   iperf、netperf，再 unixbench、iozone、ltp（未知脚本放最后）；若测试根为
-   `/musl` 或 `/glibc`，超时补打 END 标记时会自动附加相应 `-musl` /
-   `-glibc` 后缀；对 LTP 使用等价格式但更健壮的 runner：在
-   `/ltp/testcases/bin` 目录中运行并设置 PATH，每个测例通过 `setsid` 在独立
-   会话中运行并有 8 秒超时，避免官方脚本因执行辅助二进制 `cgroup_fj_proc`
-   （无限等待信号）或 `kill(0, ...)` 等测例误杀 runner 而卡死；
+5. 在测试根内扫描所有 `*_testcode.sh`，按**跨测试根阶段**串行运行：
+   - 阶段 0（quick）：每个测试根都先跑 basic、busybox、lua、libctest、
+     libcbench、cyclictest、iperf、netperf（以及未知脚本）；
+   - 阶段 1：unixbench（先 `/glibc` 后 `/musl`）；
+   - 阶段 2：iozone；
+   - 阶段 3：lmbench；
+   - 阶段 4：ltp。
+   这样即使评测总时限较短，也能保证两个测试根的高价值轻量组先完成；若
+   测试根为 `/musl` 或 `/glibc`，超时补打 END 标记时会自动附加相应
+   `-musl` / `-glibc` 后缀。对 LTP 使用等价格式但更健壮的 runner：在
+   `/ltp/testcases/bin` 目录中运行并设置 PATH，每个测例通过
+   `timeout -s KILL 8 setsid` 在独立会话中运行，每 20 个测例及结束时清理
+   残留的后台进程，并跳过会修改系统时间触发 RCU stall 的 `leapsec01*`；
 6. 对每个脚本用 `/busybox sh <script>` 在独立进程组中运行，父进程通过 pipe
    实时转发 stdout/stderr 到串口，同时检测 `#### OS COMP TEST GROUP END `
    标记；超时或脚本异常退出时杀掉整个进程组并补打 END 标记，避免一个测试
-   卡死影响后续测试点（lmbench 20 分钟、unixbench 20 分钟、iozone 15 分钟、
-   ltp 20 分钟，其余 2~5 分钟）；
+   卡死影响后续测试点（lmbench 30 分钟、unixbench 20 分钟、iozone 15 分钟、
+   ltp 5 分钟，其余 2~5 分钟）；
 7. 全部测试结束后调用 `reboot(LINUX_REBOOT_CMD_POWER_OFF)`，若平台不支持则
    尝试 `RESTART`，配合评测参数 `-no-reboot` 使 QEMU 退出。
 

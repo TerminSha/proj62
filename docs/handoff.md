@@ -44,10 +44,15 @@
   - 将 LTP 官方 `ltp_testcode.sh` 替换为等价、带标记的限时 runner：在
     `/ltp/testcases/bin` 目录运行、设置 PATH、每个测例 8 秒超时，避免官方
     脚本直接执行辅助程序 `cgroup_fj_proc`（等待 SIGUSR1）导致整个 LTP 卡死；
+    每 20 个测例及结束时清理遗留后台进程，并跳过 `leapsec01*` 以避免
+    LoongArch SMP TCG 下的 RCU stall/poweroff 挂起；
+  - 采用跨测试根阶段式调度：阶段 0 两个根先完成全部 8 个轻量组，随后依次
+    是 unixbench、iozone、lmbench、ltp 各自跨根执行，避免长耗时 LTP 阻塞
+    另一个测试根；
   - 对每个 `*_testcode.sh` 在独立进程组中运行，pipe 实时转发输出到串口，
     检测 `#### OS COMP TEST GROUP END ` 标记；超时/异常退出时杀掉进程组并
-    补打 END 标记（lmbench 20 分钟、unixbench 20 分钟、iozone 15 分钟、
-    ltp 20 分钟，其余 2~5 分钟）；测试结束主动调用
+    补打 END 标记（lmbench 30 分钟、unixbench 20 分钟、iozone 15 分钟、
+    ltp 5 分钟，其余 2~5 分钟）；测试结束主动调用
     `reboot(POWER_OFF)` / `RESTART` 使 QEMU 自动退出。
 - LoongArch 内核配置已开启 SMP：`CONFIG_SMP=y`、`CONFIG_NR_CPUS=64`，QEMU
   `-smp 2` 实测 `Detected 2 available CPU(s)`、`Booting CPU#1...`。
@@ -86,8 +91,10 @@
   - libctest：glibc 181/220，musl 217/220（双架构一致）；
   - libcbench 全部 22 项（54 行输出）。
 - **重型组**：unixbench 27 项（RV 481.1s / LA 480.4s，glibc）、iozone 8 节
-  （RV 89.0s / LA 86.4s，judge 20 项得分约 38.8/39.3）、lmbench 与 LTP
-  长跑结果、双盘 `disk.img` 场景见 `docs/test-results.md` 最新记录。
+  （RV 89.0s / LA 86.4s，judge 20 项得分约 38.8/39.3）、lmbench 四组均
+  完整 24 项；跨测试根分阶段调度与 LTP runner 清理/跳过回归见
+  `docs/test-results.md` 第 4.4 节（最终内核官方筛选镜像双架构双根通过；
+  LTP 5 分钟上限实测 RV 554 / LA 260 文件、无 OOM、正常关机）。
 - **RTC/SMP**：LoongArch `hwclock` 通过；SMP `-smp 2` CPU#1 正常启动并参与
   cyclictest/unixbench 测试。
 - **双盘测试**：RISC-V 与 LoongArch 均验证 x0 空盘 + x1 官方测试盘、x0 官方
@@ -112,12 +119,11 @@
    QEMU 9.2.1 中不存在；实际使用 `-device virtio-blk-pci,drive=x0`（内核
    同时内建 virtio-pci/virtio-mmio）。
 6. LTP 原始 `testcases/bin` 约 2844 个文件且部分测例会遗留后台进程或修改
-   系统时间；2GB 客机/20 分钟单组上限下无法全部跑完，实测中 RISC-V musl
-   因累积后台进程 OOM 杀掉 runner（init 已补打 END 并关机），LoongArch musl
-   在 `leapsec01` 附近出现 RCU stall 告警并使 poweroff 挂起（日志记录后手动
-   结束 QEMU）。限时 runner 已解决官方脚本永久卡死（`cgroup_fj_proc`）和
-   `kill(0)` 误杀 runner 的问题；如需完整 LTP 回归建议扩大内存/时限并逐组
-   运行。
+   系统时间；最终 runner 已解决官方脚本永久卡死（`cgroup_fj_proc`）、
+   `kill(0)` 误杀 runner、后台进程累积 OOM（每 20 测例清理残留进程）和
+   `leapsec01` 附近 RCU stall/poweroff 挂起（跳过该测例），并将 LTP 单组
+   超时压缩到 5 分钟以控制总运行时间，因此 LTP 仅为部分覆盖；如需完整 LTP
+   回归建议单独放宽时限/内存并逐组运行。
 
 ## 4. 尚未完成事项（仅赛事材料）
 

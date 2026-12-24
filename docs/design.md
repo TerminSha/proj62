@@ -103,10 +103,12 @@ asm-generic 系统调用号）：
    - 执行 `/busybox --install -s /bin` 安装 sleep/cp/kill/timeout 等 applet；
    - 使用 socket + ioctl 拉起 `lo`，并从 `/sys/class/net` 枚举非 loopback
      接口配置 IPv4 10.0.2.15/24（满足 netperf/glibc `AI_ADDRCONFIG`）；
-4. **扫描与排序**：在每个测试根内收集 `*_testcode.sh`，按预设优先级排序（basic ->
-   busybox -> lua -> libctest -> libcbench -> lmbench -> cyclictest -> iperf ->
-   netperf -> unixbench -> iozone -> ltp），保证即使评测总时长受限也能优先
-   完成高价值/轻量测试；
+4. **扫描与排序、跨测试根阶段执行**：在每个测试根内收集 `*_testcode.sh`
+   并按优先级排序；PID 1 按阶段遍历所有测试根：阶段 0 先让 `/glibc`、`/musl`
+   都完成 basic/busybox/lua/libctest/libcbench/cyclictest/iperf/netperf 等
+   轻量组，随后阶段 1 unixbench、阶段 2 iozone、阶段 3 lmbench、阶段 4 ltp
+   各自跨所有测试根执行，避免 `/glibc` 的长耗时 LTP 或 lmbench 把 `/musl`
+   挤到评测总时限之外；
 5. **执行与监控**：
    - 每个脚本 fork 子进程，`setpgid(0,0)` 独立进程组，`execve("/busybox",
      ["/busybox","sh",script])`；
@@ -321,8 +323,19 @@ asm-generic 系统调用号）：
     - init 在 chroot 内把 `ltp_testcode.sh` 替换为等价格式、兼容标记的
       runner：`cd /ltp/testcases/bin`、设置 PATH、每个测例通过
       `/busybox timeout -s KILL 8 /busybox setsid` 在独立会话中限时运行，
-      既避免 `kill(0, ...)` 等测例误杀 runner，也避免辅助程序挂死；输出仍为
+      既避免 `kill(0, ...)` 等测例误杀 runner，也避免辅助程序挂死；每 20 个
+      测例及结束时清理遗留的用户后台进程（保护 PID 1、worker 与 runner），
+      防止 2GB 客机被 LTP 用例累积进程 OOM；跳过 `leapsec01*` 以避免在
+      LoongArch SMP TCG 下触发 RCU stall/poweroff 挂起；输出仍为
       `RUN LTP CASE ...`/`FAIL LTP CASE ...`，使 LTP 可以继续遍历测试文件。
+
+21. **评测总时限与测试根顺序**
+    - 原实现对一个测试根跑完 12 组再跑下一个根；LTP 超时 20 分钟，若评测
+      平台存在全局时限，可能只跑完 `/glibc` 而 `/musl` 完全未执行。
+    - 改为跨测试根的阶段式调度（quick 双根 → unixbench 双根 → iozone 双根 →
+      lmbench 双根 → ltp 双根），并把 LTP 单组超时压缩到 5 分钟，同时保留
+      lmbench 30 分钟以覆盖 LoongArch TCG 慢速场景；大幅降低长尾组阻断高
+      价值组或另一个测试根的风险。
 
 ## 4. 开源代码来源、许可与增量贡献
 
