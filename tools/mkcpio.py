@@ -41,11 +41,12 @@ def add_entry(out: bytearray, name: str, mode: int, data: bytes = b"",
 
 
 def main() -> None:
-    if len(sys.argv) not in (3, 4):
-        print(f"usage: {sys.argv[0]} <init-binary> <output.cpio> [extra-file]", file=sys.stderr)
+    if len(sys.argv) not in (3, 4, 5):
+        print(f"usage: {sys.argv[0]} <init-binary> <output.cpio> [vfat-file] [libgcc-file]", file=sys.stderr)
         sys.exit(1)
     init_path, out_path = sys.argv[1], sys.argv[2]
-    extra_path = sys.argv[3] if len(sys.argv) == 4 else None
+    extra_path = sys.argv[3] if len(sys.argv) >= 4 else None
+    libgcc_path = sys.argv[4] if len(sys.argv) >= 5 else None
     with open(init_path, "rb") as f:
         init_data = f.read()
     out = bytearray()
@@ -59,6 +60,10 @@ def main() -> None:
         with open(extra_path, "rb") as f:
             extra_data = f.read()
         add_entry(out, "vfat.img", stat.S_IFREG | 0o644, extra_data, ino=5)
+    if libgcc_path:
+        with open(libgcc_path, "rb") as f:
+            libgcc_data = f.read()
+        add_entry(out, "libgcc_s.so.1", stat.S_IFREG | 0o644, libgcc_data, ino=6)
     add_entry(out, "TRAILER!!!", 0, ino=0, nlink=1)
     with open(out_path, "wb") as f:
         f.write(out)

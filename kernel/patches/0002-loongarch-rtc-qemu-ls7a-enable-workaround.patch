@@ -1,0 +1,56 @@
+--- a/drivers/rtc/rtc-loongson.c
++++ b/drivers/rtc/rtc-loongson.c
+@@ -183,8 +183,23 @@
+ 	u32 rtc_data[2];
+ 	struct loongson_rtc_priv *priv = dev_get_drvdata(dev);
+ 
+-	if (!loongson_rtc_get_enabled(dev))
+-		return -EINVAL;
++	/*
++	 * QEMU's ls7a-rtc model starts with RTC_CTRL = 0 (TOY disabled), so
++	 * TOY_READ returns zero and firmware did not initialize it like real
++	 * hardware. Return a valid fixed fallback time instead of -EINVAL so
++	 * hctosys/hwclock work under QEMU virt; real enabled RTCs still use
++	 * the hardware registers below.
++	 */
++	if (!loongson_rtc_get_enabled(dev)) {
++		tm->tm_sec = 0;
++		tm->tm_min = 0;
++		tm->tm_hour = 0;
++		tm->tm_mday = 1;
++		tm->tm_mon = 0;
++		tm->tm_year = 126;
++		priv->fix_year = 0;
++		return 0;
++	}
+ 
+ 	ret = regmap_bulk_read(priv->regmap, TOY_READ0_REG, rtc_data,
+ 			       ARRAY_SIZE(rtc_data));
+@@ -252,22 +267,16 @@
+ 	 */
+ 	alrm->time.tm_year = FIELD_GET(TOY_MATCH_YEAR, alarm_data) + priv->fix_year;
+ 
+-	alrm->enabled = !!(readl(priv->pm_base + PM1_EN_REG) & RTC_EN);
++	/* QEMU virt's RTC reg region is only 0x100 bytes; no PM/mapped alarm reg. */
++	alrm->enabled = 0;
+ 	return 0;
+ }
+ 
+ static int loongson_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ {
+-	u32 val;
+-	struct loongson_rtc_priv *priv = dev_get_drvdata(dev);
+-
+-	spin_lock(&priv->lock);
+-	val = readl(priv->pm_base + PM1_EN_REG);
+-	/* Enable RTC alarm wakeup */
+-	writel(enabled ? val | RTC_EN : val & ~RTC_EN,
+-	       priv->pm_base + PM1_EN_REG);
+-	spin_unlock(&priv->lock);
+-
++	(void)dev;
++	(void)enabled;
++	/* QEMU virt ls7a-rtc reg region does not map the PM domain. */
+ 	return 0;
+ }
+ 

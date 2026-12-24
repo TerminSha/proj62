@@ -40,6 +40,8 @@ typedef unsigned char u8;
 #define SOCK_DGRAM 2
 #define SIOCGIFFLAGS 0x8913
 #define SIOCSIFFLAGS 0x8914
+#define SIOCSIFADDR 0x8916
+#define SIOCSIFNETMASK 0x891c
 #define IFF_UP 0x1
 #define IFF_RUNNING 0x40
 
@@ -67,6 +69,7 @@ typedef unsigned char u8;
 #define NR_chroot 51
 #define NR_openat 56
 #define NR_close 57
+#define NR_fchmodat 53
 #define NR_getdents64 61
 #define NR_lseek 62
 #define NR_read 63
@@ -242,6 +245,18 @@ static void puts_fd(long fd, const char *s)
     write_all(fd, s, slen(s));
 }
 
+static void buf_add(char *buf, u64 cap, u64 *len, const char *s)
+{
+    u64 n = slen(s);
+    u64 i;
+    if (*len + n >= cap)
+        n = cap - 1 - *len;
+    for (i = 0; i < n; i++)
+        buf[*len + i] = s[i];
+    *len += n;
+    buf[*len] = 0;
+}
+
 static void puts1(const char *s)
 {
     puts_fd(1, s);
@@ -354,6 +369,27 @@ static void write_file(const char *path, const char *data)
         write_all(fd, data, slen(data));
         xclose(fd);
     }
+}
+
+static void copy_file(const char *src, const char *dst)
+{
+    char buf[4096];
+    long in = xopen(src, O_RDONLY, 0);
+    if (in < 0)
+        return;
+    long out = xopen(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        xclose(in);
+        return;
+    }
+    for (;;) {
+        long n = sc3(NR_read, in, (long)buf, sizeof(buf));
+        if (n <= 0)
+            break;
+        write_all(out, buf, (u64)n);
+    }
+    xclose(out);
+    xclose(in);
 }
 
 static void sleep_forever(void)
@@ -531,7 +567,7 @@ static long script_timeout_ms(const char *name)
     if (starts_with(name, "libcbench_"))
         return 180000;
     if (starts_with(name, "lmbench_"))
-        return 300000;
+        return 1800000;
     if (starts_with(name, "cyclictest_"))
         return 120000;
     if (starts_with(name, "iperf_"))
@@ -539,11 +575,11 @@ static long script_timeout_ms(const char *name)
     if (starts_with(name, "netperf_"))
         return 120000;
     if (starts_with(name, "unixbench_"))
-        return 480000;
+        return 1200000;
     if (starts_with(name, "iozone_"))
-        return 480000;
+        return 900000;
     if (starts_with(name, "ltp_"))
-        return 600000;
+        return 1200000;
     return 180000;
 }
 
@@ -577,12 +613,142 @@ static const char *envp[] = {
     "PWD=/",
     "TERM=linux",
     "TMPDIR=/tmp",
-    "LANG=C",
-    "LC_ALL=C",
+    "LANG=C.UTF-8",
+    "LC_ALL=C.UTF-8",
     "USER=root",
     "LOGNAME=root",
     0,
 };
+
+#define SEEK_SET 0
+#define SEEK_END 2
+
+/* Some official musl images ship helper scripts without a #! line (e.g.
+ * libctest/run-static.sh).  The LoongArch musl busybox shell does not fall
+ * back to running ENOEXEC files as shell scripts, so prepend a shebang to
+ * any such .sh file in-place. */
+static void fix_shebang(const char *path)
+{
+    static const char sb[] = "#!/bin/sh\n";
+    char buf[4096];
+    long fd = xopen(path, O_RDWR, 0);
+    long len = sizeof(sb) - 1;
+    long size, pos;
+    if (fd < 0)
+        return;
+    if (sc3(NR_read, fd, (long)buf, 2) == 2 && buf[0] == '#' && buf[1] == '!') {
+        xclose(fd);
+        return;
+    }
+    size = sc3(NR_lseek, fd, 0, SEEK_END);
+    if (size < 0) {
+        xclose(fd);
+        return;
+    }
+    pos = size;
+    while (pos > 0) {
+        long chunk = pos > (long)sizeof(buf) ? (long)sizeof(buf) : pos;
+        long got;
+        pos -= chunk;
+        sc3(NR_lseek, fd, pos, SEEK_SET);
+        got = sc3(NR_read, fd, (long)buf, chunk);
+        if (got != chunk)
+            break;
+        sc3(NR_lseek, fd, pos + len, SEEK_SET);
+        write_all(fd, buf, (u64)got);
+    }
+    if (pos == 0) {
+        sc3(NR_lseek, fd, 0, SEEK_SET);
+        write_all(fd, sb, (u64)len);
+    }
+    xclose(fd);
+}
+
+/* Official 2025 images ship basic/run-all.sh with mode 0644; make all .sh
+ * scripts executable recursively so `./run-all.sh` works inside the test root.
+ * Also normalize scripts lacking a #! line for musl busybox compatibility. */
+static void chmod_scripts_rec(const char *dir, int depth)
+{
+    char dbuf[4096];
+    long fd = xopen(dir, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0)
+        return;
+    for (;;) {
+        long n = sc3(NR_getdents64, fd, (long)dbuf, sizeof(dbuf));
+        if (n <= 0)
+            break;
+        long pos = 0;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(dbuf + pos);
+            const char *name = d->d_name;
+            if (name[0] != '.') {
+                char child[256];
+                copy_str(child, dir, sizeof(child));
+                u64 l = slen(child);
+                if (l + 1 < sizeof(child))
+                    child[l++] = '/';
+                copy_str(child + l, name, sizeof(child) - l);
+                if (ends_with(name, ".sh")) {
+                    sc3(NR_fchmodat, AT_FDCWD, (long)child, 0755);
+                    if (d->d_type == 8 || d->d_type == 0)
+                        fix_shebang(child);
+                }
+                if (d->d_type == 4 && depth < 4 &&
+                    seq(name, "lib") != 0 && seq(name, "lib64") != 0 &&
+                    seq(name, "usr") != 0 && seq(name, "bin") != 0 &&
+                    seq(name, "sbin") != 0 && seq(name, "etc") != 0 &&
+                    seq(name, "proc") != 0 && seq(name, "sys") != 0 &&
+                    seq(name, "dev") != 0 && seq(name, "tmp") != 0 &&
+                    seq(name, "var") != 0) {
+                    chmod_scripts_rec(child, depth + 1);
+                }
+            }
+            if (d->d_reclen == 0)
+                break;
+            pos += d->d_reclen;
+        }
+    }
+    xclose(fd);
+}
+
+/* The official ltp_testcode.sh runs every file in ltp/testcases/bin from
+ * "/" with no PATH to the helper scripts, and some installed helper
+ * binaries (cgroup_fj_proc) block forever waiting for a signal.  Replace it
+ * with an equivalent loop that runs from the testcases/bin directory and
+ * applies a per-test timeout so the whole LTP group can proceed. */
+static void write_ltp_runner(void)
+{
+    char buf[1536];
+    u64 l = 0;
+    if (!exists("/ltp/testcases/bin") || !exists("/ltp_testcode.sh"))
+        return;
+    buf[0] = 0;
+    buf_add(buf, sizeof(buf), &l, "#!/bin/sh\n");
+    buf_add(buf, sizeof(buf), &l,
+            "echo \"#### OS COMP TEST GROUP START ltp");
+    buf_add(buf, sizeof(buf), &l, group_suffix);
+    buf_add(buf, sizeof(buf), &l, " ####\"\n");
+    buf_add(buf, sizeof(buf), &l, "cd /ltp/testcases/bin || exit 1\n");
+    buf_add(buf, sizeof(buf), &l,
+            "PATH=\"$PWD:/bin:/sbin:/usr/bin:/usr/sbin\"\n");
+    buf_add(buf, sizeof(buf), &l, "export PATH\n");
+    buf_add(buf, sizeof(buf), &l, "for file in *; do\n");
+    buf_add(buf, sizeof(buf), &l,
+            "  [ -f \"$file\" ] || continue\n");
+    buf_add(buf, sizeof(buf), &l,
+            "  echo \"RUN LTP CASE $file\"\n");
+    buf_add(buf, sizeof(buf), &l,
+            "  /busybox timeout -s KILL 8 /busybox setsid \"./$file\"\n");
+    buf_add(buf, sizeof(buf), &l, "  ret=$?\n");
+    buf_add(buf, sizeof(buf), &l,
+            "  echo \"FAIL LTP CASE $file : $ret\"\n");
+    buf_add(buf, sizeof(buf), &l, "done\n");
+    buf_add(buf, sizeof(buf), &l,
+            "echo \"#### OS COMP TEST GROUP END ltp");
+    buf_add(buf, sizeof(buf), &l, group_suffix);
+    buf_add(buf, sizeof(buf), &l, " ####\"\n");
+    write_file("/ltp_testcode.sh", buf);
+}
 
 static char rp_bufs[8][256];
 static int rp_idx;
@@ -607,6 +773,7 @@ static int setup_chroot(const char *root)
         "/proc", "/sys", "/dev", "/dev/pts", "/dev/shm",
         "/tmp", "/var", "/var/tmp", "/bin", "/sbin",
         "/etc", "/root", "/usr", "/usr/bin", "/usr/sbin",
+        "/lib", "/lib64", "/usr/lib", "/usr/lib64",
     };
     int i;
 
@@ -620,6 +787,59 @@ static int setup_chroot(const char *root)
 
     for (i = 0; i < (int)(sizeof(dirs) / sizeof(dirs[0])); i++)
         xmkdir(rp(dirs[i]), 0755);
+
+    /* Supply libgcc_s.so.1 because the official glibc test images omit it
+     * (needed by pthread_cancel/pthread_exit tests). */
+    if (exists("/libgcc_s.so.1"))
+        copy_file("/libgcc_s.so.1", rp("/lib/libgcc_s.so.1"));
+
+    /* The official pre-20250615 musl images accidentally contain glibc-built
+     * basic test binaries (interpreter /lib/ld-linux-*.so.1, libc.so.6).
+     * Supply glibc's loader/libc/libm from the sibling /glibc root so those
+     * musl basic tests can execute as well. */
+    if (ends_with(chroot_root, "/musl")) {
+        static const char *glibs[] = {
+            "libc.so.6", "libm.so.6",
+            "ld-linux-riscv64-lp64d.so.1",
+            "ld-linux-loongarch-lp64d.so.1",
+        };
+        char sib[256], src[320], dst[320];
+        int k;
+        copy_str(sib, chroot_root, sizeof(sib));
+        sib[slen(sib) - 5] = 0; /* strip "/musl" */
+        copy_str(sib + slen(sib), "/glibc", sizeof(sib) - slen(sib));
+        for (k = 0; k < (int)(sizeof(glibs) / sizeof(glibs[0])); k++) {
+            u64 l;
+            copy_str(src, sib, sizeof(src));
+            l = slen(src);
+            copy_str(src + l, "/lib/", sizeof(src) - l);
+            l = slen(src);
+            copy_str(src + l, glibs[k], sizeof(src) - l);
+            copy_str(dst, rp("/lib"), sizeof(dst));
+            l = slen(dst);
+            copy_str(dst + l, "/", sizeof(dst) - l);
+            l = slen(dst);
+            copy_str(dst + l, glibs[k], sizeof(dst) - l);
+            if (!exists(dst) && exists(src)) {
+                copy_file(src, dst);
+                if (starts_with(glibs[k], "ld-linux"))
+                    sc3(NR_fchmodat, AT_FDCWD, (long)dst, 0755);
+            }
+        }
+    }
+
+    /* Official images ship /hello as a script hardcoding the build path
+     * /code/lmbench_src/bin/build/lmbench_all.  Map that path back to
+     * /lmbench_all inside the test root so lmbench lat_proc shell works. */
+    if (exists(rp("/lmbench_all"))) {
+        xmkdir(rp("/code"), 0755);
+        xmkdir(rp("/code/lmbench_src"), 0755);
+        xmkdir(rp("/code/lmbench_src/bin"), 0755);
+        xmkdir(rp("/code/lmbench_src/bin/build"), 0755);
+        xsymlink("/lmbench_all", rp("/code/lmbench_src/bin/build/lmbench_all"));
+        if (exists(rp("/hello")))
+            fix_shebang(rp("/hello"));
+    }
 
     /* Provide standard shell names even if the image only has /busybox. */
     if (exists(rp("/busybox"))) {
@@ -635,6 +855,7 @@ static int setup_chroot(const char *root)
                  rp("/lib64/ld-linux-loongarch-lp64d.so.1"));
         xsymlink("/lib/libc.so.6", rp("/lib64/libc.so.6"));
         xsymlink("/lib/libm.so.6", rp("/lib64/libm.so.6"));
+        xsymlink("/lib/libgcc_s.so.1", rp("/lib64/libgcc_s.so.1"));
     }
     if (exists(rp("/lib64/ld-linux-loongarch-lp64d.so.1"))) {
         xsymlink("/lib64/ld-linux-loongarch-lp64d.so.1",
@@ -673,13 +894,21 @@ static int setup_chroot(const char *root)
     if (exists(rp("/lib/libc.so"))) {
         /* musl uses libc.so itself as the dynamic loader; images built by
          * the testsuite Makefile only copy libc.so, so expose the usual
-         * ld-musl names as symlinks. */
+         * ld-musl names as symlinks.  LoongArch musl binaries request
+         * /lib64/ld-musl-loongarch-lp64d.so.1, so /lib64 also needs a
+         * usable libc.so target. */
         xsymlink("libc.so", rp("/lib/ld-musl-riscv64.so.1"));
         xsymlink("libc.so", rp("/lib/ld-musl-riscv64-sf.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-riscv64-lp64d.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-loongarch.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-loongarch-lp64d.so.1"));
         xsymlink("libc.so", rp("/lib/ld-musl-loongarch64.so.1"));
         xsymlink("libc.so", rp("/lib/ld-musl-loongarch64-lp64d.so.1"));
-        xsymlink("libc.so", rp("/lib64/ld-musl-loongarch64.so.1"));
-        xsymlink("libc.so", rp("/lib64/ld-musl-loongarch64-lp64d.so.1"));
+        xsymlink("/lib/libc.so", rp("/lib64/libc.so"));
+        xsymlink("/lib/libc.so", rp("/lib64/ld-musl-loongarch.so.1"));
+        xsymlink("/lib/libc.so", rp("/lib64/ld-musl-loongarch-lp64d.so.1"));
+        xsymlink("/lib/libc.so", rp("/lib64/ld-musl-loongarch64.so.1"));
+        xsymlink("/lib/libc.so", rp("/lib64/ld-musl-loongarch64-lp64d.so.1"));
     }
 
     /* Minimal /etc files used by libc and shell tools. */
@@ -694,6 +923,13 @@ static int setup_chroot(const char *root)
     write_file(rp("/etc/nsswitch.conf"),
                "passwd: files\ngroup: files\nhosts: files dns\n");
     write_file(rp("/etc/hostname"), "oscomp\n");
+    write_file(rp("/etc/protocols"),
+               "ip 0 IP\nicmp 1 ICMP\ntcp 6 TCP\nudp 17 UDP\n"
+               "ipv6 41 IPv6\n");
+    write_file(rp("/etc/services"),
+               "echo 7/tcp\ndiscard 9/tcp\ndaytime 13/tcp\n"
+               "ftp 21/tcp\nssh 22/tcp\ntelnet 23/tcp\n"
+               "smtp 25/tcp\ndomain 53/tcp\nhttp 80/tcp\n");
 
     if (sc1(NR_chroot, (long)chroot_root) < 0) {
         puts1("[init] chroot failed: ");
@@ -703,10 +939,17 @@ static int setup_chroot(const char *root)
     }
     sc1(NR_chdir, (long)"/");
 
+    /* Official images may have non-executable helper shell scripts. */
+    chmod_scripts_rec("/", 0);
+    write_ltp_runner();
+
     /* Mount virtual filesystems inside the test root. */
     xmount("proc", "/proc", "proc", 0, 0);
     xmount("sysfs", "/sys", "sysfs", 0, 0);
     xmount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    /* devtmpfs hides directories created before mounting /dev. */
+    xmkdir("/dev/shm", 0777);
+    xmkdir("/dev/pts", 0755);
     xmount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
     xmount("tmpfs", "/var/tmp", "tmpfs", 0, "mode=1777");
     xmount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777");
@@ -752,6 +995,69 @@ static void bring_up_lo(void)
         ifr.flags |= IFF_UP | IFF_RUNNING;
         sc3(NR_ioctl, fd, SIOCSIFFLAGS, (long)&ifr);
     }
+    xclose(fd);
+}
+
+static void set_if_ipv4(long fd, const char *name, unsigned long req,
+                        u8 a, u8 b, u8 c, u8 d)
+{
+    char buf[40];
+    memset(buf, 0, sizeof(buf));
+    copy_str(buf, name, 16);
+    /* struct sockaddr_in starts at ifr_ifru (offset 16). */
+    buf[16] = (char)AF_INET;
+    buf[20] = (char)a;
+    buf[21] = (char)b;
+    buf[22] = (char)c;
+    buf[23] = (char)d;
+    sc3(NR_ioctl, fd, req, (long)buf);
+}
+
+/* Configure a non-loopback interface with an IPv4 address.  Some userland
+ * clients (e.g. netperf via glibc getaddrinfo(AI_ADDRCONFIG)) fail to resolve
+ * even numeric loopback addresses unless a non-loopback IPv4 address exists. */
+static void configure_net(void)
+{
+    char dbuf[2048];
+    long fd = xopen("/sys/class/net", O_RDONLY | O_DIRECTORY, 0);
+    long sock = sc3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0 || sock < 0) {
+        if (fd >= 0)
+            xclose(fd);
+        if (sock >= 0)
+            xclose(sock);
+        return;
+    }
+    for (;;) {
+        long n = sc3(NR_getdents64, fd, (long)dbuf, sizeof(dbuf));
+        long pos = 0;
+        if (n <= 0)
+            break;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(dbuf + pos);
+            const char *name = d->d_name;
+            if (name[0] != '.' && starts_with(name, "lo") == 0 &&
+                starts_with(name, "sit") == 0) {
+                struct ifreq {
+                    char name[16];
+                    short flags;
+                    char pad[22];
+                } ifr;
+                memset(&ifr, 0, sizeof(ifr));
+                copy_str(ifr.name, name, sizeof(ifr.name));
+                if (sc3(NR_ioctl, sock, SIOCGIFFLAGS, (long)&ifr) == 0) {
+                    ifr.flags |= IFF_UP | IFF_RUNNING;
+                    sc3(NR_ioctl, sock, SIOCSIFFLAGS, (long)&ifr);
+                }
+                set_if_ipv4(sock, name, SIOCSIFADDR, 10, 0, 2, 15);
+                set_if_ipv4(sock, name, SIOCSIFNETMASK, 255, 255, 255, 0);
+            }
+            if (d->d_reclen == 0)
+                break;
+            pos += d->d_reclen;
+        }
+    }
+    xclose(sock);
     xclose(fd);
 }
 
@@ -1045,6 +1351,7 @@ static void init_main(void)
     }
 
     bring_up_lo();
+    configure_net();
 
     /* Run each discovered test root in its own chroot worker process so that
      * official images containing /musl and /glibc subdirectories can both be

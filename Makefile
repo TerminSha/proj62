@@ -17,6 +17,7 @@ JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 LINUX_VER := 6.12.123
 # Source tarball is split into <100MB chunks to satisfy GitHub's file size limit.
 LINUX_PARTS := $(sort $(wildcard $(PROJ)/kernel/linux-$(LINUX_VER).tar.xz.part*))
+KERNEL_PATCHES := $(sort $(wildcard $(PROJ)/kernel/patches/*.patch))
 LINUX_SRC := $(BUILD)/linux-$(LINUX_VER)
 
 # Cross toolchain prefixes (override on the command line if needed)
@@ -67,11 +68,11 @@ $(BUILD)/init-la: init/init.c | $(BUILD)
 	$(LA_CC) -Os -ffreestanding -fno-stack-protector -fno-builtin -nostdlib \
 	  -static -no-pie -Wl,--build-id=none -Wl,-e,_start -o $@ $<
 
-$(BUILD)/initramfs-rv.cpio: $(BUILD)/init-rv tools/mkcpio.py assets/vfat.img
-	python3 tools/mkcpio.py $< $@ assets/vfat.img
+$(BUILD)/initramfs-rv.cpio: $(BUILD)/init-rv tools/mkcpio.py assets/vfat.img assets/libgcc_s-rv.so.1
+	python3 tools/mkcpio.py $< $@ assets/vfat.img assets/libgcc_s-rv.so.1
 
-$(BUILD)/initramfs-la.cpio: $(BUILD)/init-la tools/mkcpio.py assets/vfat.img
-	python3 tools/mkcpio.py $< $@ assets/vfat.img
+$(BUILD)/initramfs-la.cpio: $(BUILD)/init-la tools/mkcpio.py assets/vfat.img assets/libgcc_s-la.so.1
+	python3 tools/mkcpio.py $< $@ assets/vfat.img assets/libgcc_s-la.so.1
 
 initramfs: $(BUILD)/initramfs-rv.cpio $(BUILD)/initramfs-la.cpio
 
@@ -85,8 +86,10 @@ $(BUILD)/.linux-src: $(LINUX_PARTS) | $(BUILD)
 	cat $(LINUX_PARTS) | tar -xJf - -C $(BUILD)
 	touch $@
 
-$(BUILD)/.linux-patched: $(BUILD)/.linux-src kernel/patches/0001-loongarch-qemu-virt-dtb-fallback.patch
-	cd $(LINUX_SRC) && patch -p1 --forward < $(PROJ)/kernel/patches/0001-loongarch-qemu-virt-dtb-fallback.patch
+$(BUILD)/.linux-patched: $(BUILD)/.linux-src $(KERNEL_PATCHES)
+	cd $(LINUX_SRC) && for p in $(KERNEL_PATCHES); do \
+	  echo "applying $$p"; patch -p1 --forward < $$p || exit 1; \
+	done
 	touch $@
 
 # ---------------------------------------------------------------------------
@@ -94,7 +97,7 @@ $(BUILD)/.linux-patched: $(BUILD)/.linux-src kernel/patches/0001-loongarch-qemu-
 # ---------------------------------------------------------------------------
 build-rv: $(BUILD)/.linux-patched $(BUILD)/initramfs-rv.cpio configs/rv.config configs/rv-wrap.ld
 	@mkdir -p $(BUILD)/linux-rv
-	@if [ ! -f $(BUILD)/linux-rv/.config ]; then cp configs/rv.config $(BUILD)/linux-rv/.config; fi
+	@cp configs/rv.config $(BUILD)/linux-rv/.config
 	@$(LINUX_SRC)/scripts/config --file $(BUILD)/linux-rv/.config \
 	  --set-str INITRAMFS_SOURCE "$(BUILD)/initramfs-rv.cpio"
 	@$(MAKE) -s -C $(LINUX_SRC) O=$(BUILD)/linux-rv ARCH=riscv CROSS_COMPILE=$(RV_PREFIX) olddefconfig >/dev/null
@@ -107,7 +110,7 @@ build-rv: $(BUILD)/.linux-patched $(BUILD)/initramfs-rv.cpio configs/rv.config c
 
 build-la: $(BUILD)/.linux-patched $(BUILD)/initramfs-la.cpio configs/la.config
 	@mkdir -p $(BUILD)/linux-la
-	@if [ ! -f $(BUILD)/linux-la/.config ]; then cp configs/la.config $(BUILD)/linux-la/.config; fi
+	@cp configs/la.config $(BUILD)/linux-la/.config
 	@$(LINUX_SRC)/scripts/config --file $(BUILD)/linux-la/.config \
 	  --set-str INITRAMFS_SOURCE "$(BUILD)/initramfs-la.cpio"
 	@$(MAKE) -s -C $(LINUX_SRC) O=$(BUILD)/linux-la ARCH=loongarch CROSS_COMPILE=$(LA_PREFIX) olddefconfig >/dev/null

@@ -1,0 +1,4 @@
+# This Dockerfile only builds the toolchain/QEMU environment and does not
+# COPY project files into the image; keep the build context tiny.
+*
+!Dockerfile

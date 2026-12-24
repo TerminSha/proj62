@@ -45,8 +45,8 @@ reboot(POWER_OFF) / 重启，QEMU 退出
    最大程度通过 basic、busybox、lua、libctest、libcbench、lmbench、iperf、
    netperf、cyclictest、unixbench、iozone、ltp 等测试组；
 2. 原生支持 EXT4、virtio-blk/virtio-net、8250 串口、SMP、QEMU virt 平台；
-3. 采用最小化配置把内核体积控制在约 5~7MB（含内嵌 initramfs），启动快、占用
-   内存小，能够适应评测机内存与时间限制。
+3. 采用最小化配置把内核体积控制在约 4.5MB/7.5MB（含内嵌 initramfs），启动
+   快、占用内存小，能够适应评测机内存与时间限制。
 
 本项目的增量贡献在于：针对赛题自动评测场景完成双架构最小化内核配置、QEMU
 直接启动适配、freestanding init 测试运行器、严格超时与进程组清理机制、构建
@@ -57,13 +57,14 @@ reboot(POWER_OFF) / 重启，QEMU 退出
 ### 2.1 基础内核功能（Linux 6.12.123 + 精简配置）
 
 - 架构：RISC-V64 (`rv64gc`, Sv39, SBI/OpenSBI) 与 LoongArch64 (16KB 页,
-  LoongArch virt, ACPI/DT)；
+  LoongArch virt, ACPI/DT；开启 `CONFIG_SMP=y`、`CONFIG_NR_CPUS=64`)；
 - 进程/线程：支持 fork/clone/execve/wait4/管道/信号/futex/多任务调度；
 - 内存：MMU、虚拟内存、按需分页、mmap/brk/shmem/memfd、tmpfs；
 - 文件系统：EXT4（读写、日志恢复）、procfs、sysfs、devtmpfs、devpts、
   tmpfs；
 - 设备：virtio-blk（PCI/MMIO）、virtio-net、8250 串口控制台、PCI host
-  generic、SMP；
+  generic、SMP、RTC（RISC-V goldfish / LoongArch ls7a-rtc）、高精度定时器
+  (`CONFIG_HIGH_RES_TIMERS=y`)、loop/vfat；
 - 网络：IPv4/IPv6、TCP/UDP、UNIX socket、loopback 网卡；
 - 动态链接：`BINFMT_ELF` + `BINFMT_SCRIPT`，支持 glibc / musl 动态链接器
   与 shebang 脚本；
@@ -88,13 +89,20 @@ asm-generic 系统调用号）：
    - PID 1 留在 chroot 外；对每个测试根 fork 一个 worker 进程，worker
      `chroot` 到该测试根，从而可在一次启动中依次测试 `/musl` 与 `/glibc`；
    - 创建 `/proc /sys /dev /dev/pts /dev/shm /tmp /var/tmp /bin /sbin /etc
-     /root /usr/...` 等目录；
+     /root /usr/...` 等目录；挂载 devtmpfs 后重新创建 `/dev/shm`、`/dev/pts`
+     再挂 tmpfs/devpts，使 `shm_open`/POSIX 信号量可用；
    - 写入最小 `/etc/passwd`、`/etc/group`、`/etc/hosts`、`/etc/resolv.conf`、
-     `/etc/nsswitch.conf`、`/etc/hostname`；
+     `/etc/nsswitch.conf`、`/etc/hostname`、`/etc/protocols`、`/etc/services`；
    - 建立 `/bin/sh`、`/bin/bash`、`/bin/busybox` -> `/busybox` 符号链接；
+   - 递归把 `.sh` 设为 0755；对缺少 `#!` 的脚本原地补充 `#!/bin/sh`；
+   - 内嵌并复制 `libgcc_s.so.1`（补官方镜像缺少的 pthread cancel 运行库）；
+   - 官方 musl 镜像中的 basic 测试为 glibc 动态程序，从同盘 `/glibc/lib`
+     复制 `ld-linux-*.so.1`、`libc.so.6`、`libm.so.6` 到 musl 根后再建立
+     兼容链接；
    - 在 chroot 内重新挂载 proc/sys/devtmpfs/tmpfs/devpts；
-   - 执行 `/busybox --install -s /bin` 安装 sleep/cp/kill 等 applet 链接；
-   - 使用 socket + ioctl(SIOCSIFFLAGS) 拉起 `lo` 网卡；
+   - 执行 `/busybox --install -s /bin` 安装 sleep/cp/kill/timeout 等 applet；
+   - 使用 socket + ioctl 拉起 `lo`，并从 `/sys/class/net` 枚举非 loopback
+     接口配置 IPv4 10.0.2.15/24（满足 netperf/glibc `AI_ADDRCONFIG`）；
 4. **扫描与排序**：在每个测试根内收集 `*_testcode.sh`，按预设优先级排序（basic ->
    busybox -> lua -> libctest -> libcbench -> lmbench -> cyclictest -> iperf ->
    netperf -> unixbench -> iozone -> ltp），保证即使评测总时长受限也能优先
@@ -122,10 +130,13 @@ asm-generic 系统调用号）：
    访问问题；
 2. `tools/mkcpio.py` 生成 newc 格式 cpio，包含 `/dev/console`、`/dev/null`
    设备节点、`/init`；
-3. 解压 `kernel/linux-6.12.123.tar.xz.part*` 分卷（`cat` 合并后即完整 tar.xz），应用 LoongArch QEMU 直接启动设备树
-   回退补丁；
-4. 使用 `configs/rv.config` / `configs/la.config`，通过 `scripts/config`
-   动态写入当前项目路径下的 `INITRAMFS_SOURCE`，`olddefconfig` 后编译内核；
+3. 解压 `kernel/linux-6.12.123.tar.xz.part*` 分卷（`cat` 合并后即完整 tar.xz），
+   按文件名顺序应用 `kernel/patches/*.patch` 全部补丁（目前为 LoongArch QEMU
+   直接启动 FDT 回退补丁和 ls7a-rtc 兼容补丁）；
+4. 每次构建都把 `configs/rv.config` / `configs/la.config` 复制为构建目录
+   的 `.config`，再通过 `scripts/config` 动态写入当前项目路径下的
+   `INITRAMFS_SOURCE`，`olddefconfig` 后编译内核（保证配置修改在增量构建中
+   也一定生效）；
 5. RISC-V：因原生 `vmlinux` ELF 的物理地址从 0 开始会与 QEMU MROM 重叠，
    将 `arch/riscv/boot/Image` 用 `objcopy` 封装为加载地址/入口均为
    `0x80200000` 的 ELF（`configs/rv-wrap.ld`），输出 `kernel-rv`；
@@ -237,13 +248,81 @@ asm-generic 系统调用号）：
       超时补打 `END` 标记时也会根据测试根路径自动附加 `-musl`/`-glibc` 后缀。
 
 13. **构建耗时与依赖**
-    - 最小化配置把内核控制在 ~6MB，并关闭模块；仓库同时附带预构建
+    - 最小化配置把内核控制在约 4.5MB/7.5MB，并关闭模块；仓库同时附带预构建
       `kernel-rv`/`kernel-la`，在评测容器缺少内核构建依赖或时间紧张时可
       直接通过 `make all` 使用预构建镜像；`make rebuild` 可从
-      `kernel/linux-6.12.123.tar.xz.part*` 分卷（`cat` 合并后即完整 tar.xz） 完整重建（需按 README/Dockerfile 安装
-      工具链与构建依赖）。
-    - 本地使用 QEMU 9.2.1 验证（与官方评测版本一致）；QEMU 8.2 的
-      LoongArch FDT 存在 memory reg cells 生成错误，不作为最终验证环境。
+      `kernel/linux-6.12.123.tar.xz.part*` 分卷（`cat` 合并后即完整 tar.xz）
+      完整重建（需按 README/Dockerfile 安装工具链与构建依赖）。
+    - 本地和 Docker 容器内均使用 QEMU 9.2.1 验证（与官方评测版本一致）；
+      QEMU 8.2 的 LoongArch FDT 存在 memory reg cells 生成错误及缺少所需
+      运行库组合，不作为最终验证环境。Dockerfile 采用两阶段构建：从源码
+      编译 QEMU 9.2.1 并在最终阶段安装 `libglib2.0-0t64`、`libpixman-1-0`、
+      `libslirp0`、`libfdt1` 等运行库；已实测 `docker build` 成功且容器内
+      `make all` / `make rebuild` 通过。
+
+14. **LoongArch SMP 支持**
+    - 原 `configs/la.config` 关闭 SMP，`-smp 2` 只使用 CPU0，影响 cyclictest
+      `-t8`、unixbench 多任务等；开启 `CONFIG_SMP=y`、`CONFIG_NR_CPUS=64`
+      后，QEMU `-smp 2` 实测 `Detected 2 available CPU(s)`、`Booting CPU#1...`，
+      cyclictest 8 线程与多任务测试正常。
+
+15. **LoongArch QEMU ls7a-rtc / hwclock**
+    - QEMU `ls7a-rtc` 启动时 TOY 未使能，Linux `rtc-loongson` 读取 RTC_CTRL
+      发现未使能返回 `-EINVAL`，导致 `hctosys` 失败、busybox `hwclock` 报
+      `RTC_RD_TIME: Invalid argument`；且 QEMU 的 RTC 寄存器区没有 PM/alarm
+      映射。
+    - 新增 `kernel/patches/0002-loongarch-rtc-qemu-ls7a-enable-workaround.patch`：
+      未使能时返回有效的 2026-01-01 固定时间，alarm 查询返回 disabled，
+      alarm irq enable 变为 no-op；实测 `loongson-rtc 100d0100.rtc: registered
+      as rtc0`、`setting system clock to 2026-01-01T00:00:00 UTC`，`hwclock`
+      通过。
+
+16. **官方 pre-20250615 镜像权限/脚本格式与 musl 加载器问题**
+    - `/glibc/basic/run-all.sh` 等脚本为 0644，`./run-all.sh` 报
+      `Permission denied`；部分 `.sh` 无 shebang，LoongArch musl busybox 不会
+      对 ENOEXEC 文件回退到 shell 解释，导致 `./run-static.sh: Exec format
+      error`；LoongArch musl ELF 解释器实际路径是
+      `/lib64/ld-musl-loongarch-lp64d.so.1`（非 `loongarch64-lp64d`）。
+    - init 递归设置所有 `.sh` 为 0755、原地补充 `#!/bin/sh`，并补齐
+      `/lib/ld-musl-loongarch-lp64d.so.1`、`/lib64/ld-musl-loongarch-lp64d.so.1`
+      等链接（以及 `/lib64/libc.so -> /lib/libc.so`），使 libctest
+      static+dynamic 在双架构 musl 根均正常执行。
+
+17. **官方 musl 镜像 libgcc_s 缺失与 basic 测试链接 glibc**
+    - 官方 glibc 镜像未提供 `libgcc_s.so.1`，导致 pthread_cancel 等测试
+      报 `libgcc_s.so.1 must be installed`；init 将内嵌的 `libgcc_s.so.1`
+      复制到各测试根 `/lib` 并建立兼容链接，glibc libctest 通过数由 179
+      提升到 181/220。
+    - 官方 pre-20250615 的 `/musl/basic` 二进制实际是 glibc 动态程序
+      （解释器 `/lib/ld-linux-*.so.1`，NEEDED `libc.so.6`），而 musl 根只有
+      musl libc.so，导致 basic-musl 全部 `not found`；init 在进入 musl 根前
+      从同盘 `/glibc/lib` 复制 loader/libc/libm，使 basic-musl 32 项测例可运行。
+
+18. **netperf 在 glibc 下无法解析 127.0.0.1**
+    - 现象：`getaddrinfo returned -2 Name or service not known`，即使
+      `/etc/hosts` 正确；原因为 glibc `AI_ADDRCONFIG` 需要至少一个非 loopback
+      的 IPv4 地址，而 init 只拉起 `lo`。
+    - init 枚举 `/sys/class/net` 对非 loopback 接口设置 10.0.2.15/24，并写入
+      最小 `/etc/protocols`、`/etc/services`；netperf 5/5 项在 glibc/musl
+      双架构均通过且不再出现 `enable_enobufs` 警告。
+
+19. **/dev/shm 与高精度定时器**
+    - 先创建 `/dev/shm` 再挂载 devtmpfs 会把目录覆盖掉，导致 cyclictest
+      `shm_open No such file or directory`、libctest 部分 shm 相关测例失败；
+      改为挂载 devtmpfs 后重新创建 `/dev/shm`、`/dev/pts` 并挂载
+      tmpfs/devpts，musl libctest 由 215 提升到 217/220。
+    - 开启 `CONFIG_HIGH_RES_TIMERS=y` 后 cyclictest 不再报
+      `High resolution timers not available`，计时延迟降至微秒级。
+
+20. **LTP 官方脚本卡死与 shell 测试环境**
+    - 官方 `ltp_testcode.sh` 在根目录运行 `ltp/testcases/bin/*` 且不设置
+      PATH，导致 `. tst_test.sh` 等相对 helper 找不到；同时会直接执行辅助
+      程序 `cgroup_fj_proc`（设计上等待 SIGUSR1），使整个 LTP 组无限阻塞。
+    - init 在 chroot 内把 `ltp_testcode.sh` 替换为等价格式、兼容标记的
+      runner：`cd /ltp/testcases/bin`、设置 PATH、每个测例通过
+      `/busybox timeout -s KILL 8 /busybox setsid` 在独立会话中限时运行，
+      既避免 `kill(0, ...)` 等测例误杀 runner，也避免辅助程序挂死；输出仍为
+      `RUN LTP CASE ...`/`FAIL LTP CASE ...`，使 LTP 可以继续遍历测试文件。
 
 ## 4. 开源代码来源、许可与增量贡献
 
@@ -252,15 +331,16 @@ asm-generic 系统调用号）：
 | Linux 6.12.123 | kernel.org | GPL-2.0 | 基础内核 | 新增 RISC-V/LoongArch 最小化配置；LoongArch QEMU virt FDT 回退补丁；内嵌自研 initramfs |
 | RISC-V Image 包装 | 本项目 | GPL-2.0/MIT | 生成 `kernel-rv` | `configs/rv-wrap.ld` + Makefile 封装 |
 | `init/init.c` | 本项目原创 | MIT | PID 1 测试运行器 | 自动 EXT4 扫描、chroot、busybox 环境、脚本优先级、输出转发、超时/进程组清理、关机 |
-| `tools/mkcpio.py` | 本项目原创 | MIT | initramfs 打包 | newc cpio 生成，内嵌 /init 与 /vfat.img |
+| `tools/mkcpio.py` | 本项目原创 | MIT | initramfs 打包 | newc cpio 生成，内嵌 /init、/vfat.img、libgcc_s |
 | `assets/vfat.img` | 本项目生成（mkfs.vfat） | 无版权限制 | 本地测试用空白 FAT 镜像 | 供 basic mount/umount 通过 loop 挂载 |
-| Linux 源码补丁 | 本项目原创 | GPL-2.0 | LoongArch 直接启动 | `0001-loongarch-qemu-virt-dtb-fallback.patch` |
+| `assets/libgcc_s-*.so.1` | 交叉 GCC 工具链运行时 | GPL-3.0 + GCC Runtime Library Exception | 补官方镜像 pthread 运行库 | 嵌入 initramfs，复制到测试根 `/lib` |
+| Linux 源码补丁 | 本项目原创 | GPL-2.0 | LoongArch 直接启动/RTC | `0001-loongarch-qemu-virt-dtb-fallback.patch`、`0002-loongarch-rtc-qemu-ls7a-enable-workaround.patch` |
 | 测试工具/脚本 | oscomp 赛题仓库 | 各自原始许可 | 仅本地测试验证 | 不随内核分发；见 `docs/test-results.md` |
 
 本项目的改进内容与增量贡献总结：
 
-1. 面向自动评测的完整双架构 Linux 最小配置（内核仅 ~5.7MB/6.8MB，启动后自动
-   完成测试流程）；
+1. 面向自动评测的完整双架构 Linux 最小配置（内核约 4.5MB/7.5MB，启动后
+   自动完成测试流程）；
 2. 完全自研的无 libc freestanding init：支持 EXT4 测试盘自动发现、chroot、
    动态/静态用户程序运行环境、测试脚本扫描排序、输出实时转发与结束标记
    检测、按测试组超时与进程组清理、自动关机；

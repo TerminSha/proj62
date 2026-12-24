@@ -11,7 +11,12 @@
      RISC-V ELF 物理地址与 MROM 重叠、旧设备树 `riscv,isa` 兼容选项、FPU
      配置、LoongArch QEMU virt 直接启动时设备树地址回退等）；
   4. 辅助整理 Makefile、Dockerfile、设计文档与测试报告；
-  5. 辅助生成和运行本地冒烟测试镜像/测试脚本。
-- 人工核对与测试：所有配置、补丁、内核构建和 QEMU 测试均在隔离的 Ubuntu
-  24.04 虚拟机中实际执行并核对结果；AI 生成内容不作为未经测试的最终依据。
-- 记录：开发过程可在项目文件修改记录及最终 git 提交历史中追溯。
+  5. 辅助生成和运行本地冒烟测试镜像/测试脚本；
+  6. 辅助排查官方 pre-20250615 测试镜像兼容性问题（musl/glibc 动态加载器、
+     libgcc_s、脚本权限/shebang、LTP runner 卡死、netperf 地址解析等）并
+     根据实测日志修复 `init/init.c`、内核配置与 Dockerfile。
+- 人工核对与测试：所有配置、补丁、内核构建和 QEMU/Docker 测试均在隔离的
+  Ubuntu 24.04 虚拟机中实际执行并核对结果；AI 生成内容不作为未经测试的
+  最终依据。
+- 记录：开发过程可在项目文件修改记录及最终 git 提交历史中追溯；完整
+  测试结果与已知限制见 `docs/test-results.md` 与 `docs/handoff.md`。

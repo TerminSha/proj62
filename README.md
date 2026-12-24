@@ -17,22 +17,26 @@
 ```
 .
 ├── Makefile                    # make all / make clean / make initramfs
-├── Dockerfile                  # 可复现构建环境（Ubuntu 24.04 + 双架构工具链 + QEMU）
+├── Dockerfile                  # 可复现构建环境（Ubuntu 24.04 + 双架构工具链 + QEMU 9.2.1）
+├── .dockerignore               # 仅向 Docker 构建阶段发送 Dockerfile
 ├── README.md
 ├── init/
 │   └── init.c                  # 自研 freestanding PID 1 测试运行器（无 libc）
 ├── tools/
 │   └── mkcpio.py               # 生成内嵌 initramfs (newc cpio)
 ├── assets/
-│   └── vfat.img                # 内嵌 4MB 空白 FAT 镜像（供 basic mount/umount 测例）
+│   ├── vfat.img                # 内嵌 4MB 空白 FAT 镜像（供 basic mount/umount 测例）
+│   ├── libgcc_s-rv.so.1        # 内嵌 libgcc_s（补官方镜像缺少的 pthread cancel 运行库）
+│   └── libgcc_s-la.so.1        # 同上（LoongArch64）
 ├── configs/
 │   ├── rv.config               # Linux 6.12.123 最小化 RISC-V 内核配置
-│   ├── la.config               # Linux 6.12.123 最小化 LoongArch 内核配置
+│   ├── la.config               # Linux 6.12.123 最小化 LoongArch 内核配置（SMP + RTC）
 │   └── rv-wrap.ld              # 将 RISC-V Image 封装为加载于 0x80200000 的 ELF
 ├── kernel/
 │   ├── linux-6.12.123.tar.xz.part*  # 完整 Linux 6.12.123 源码（分卷 <100MB）
 │   └── patches/
-│       └── 0001-loongarch-qemu-virt-dtb-fallback.patch
+│       ├── 0001-loongarch-qemu-virt-dtb-fallback.patch
+│       └── 0002-loongarch-rtc-qemu-ls7a-enable-workaround.patch
 ├── docs/
 │   ├── design.md               # 内核设计文档（架构、功能、问题与解决、来源与增量）
 │   ├── test-results.md         # 双平台测试结果与性能数据
@@ -81,13 +85,16 @@ docker run --rm -it -v "$PWD":/project proj62-env
 cd /project && make all
 ```
 
-`Dockerfile` 使用 Ubuntu 24.04，安装 QEMU、RISC-V 交叉工具链、内核构建依赖，
-并下载赛题官方开发环境仓库中的 LoongArch64 GCC 13.2 工具链。也可以通过构建
-参数替换镜像/工具链 URL。
+`Dockerfile` 使用 Ubuntu 24.04：第一阶段从源码编译与官方一致的 QEMU 9.2.1
+（`riscv64-softmmu`、`loongarch64-softmmu`，支持 slirp），第二阶段安装
+RISC-V 交叉工具链、内核构建依赖及 QEMU 运行库，并下载赛题官方开发环境仓库
+中的 LoongArch64 GCC 13.2 工具链。可通过 `--build-arg APT_MIRROR=...`、
+`QEMU_SRC_URL=...`、`LA_TOOLCHAIN_URL=...` 替换镜像/下载地址。该镜像已实测
+`docker build` 成功，容器内可执行 `make all` 与从分卷源码的 `make rebuild`。
 
 ### 2.3 运行官方 QEMU 命令
 
-RISC-V64（与赛题 README 一致）：
+RISC-V64（与赛题 README 一致，可用 `-smp 2` 验证 SMP）：
 
 ```bash
 qemu-system-riscv64 -machine virt -kernel kernel-rv -m 512M -nographic -smp 1 \
@@ -100,10 +107,11 @@ qemu-system-riscv64 -machine virt -kernel kernel-rv -m 512M -nographic -smp 1 \
   -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
 ```
 
-LoongArch64（内存需要大于 1G；驱动设备使用 virtio-blk/net PCI）：
+LoongArch64（内存需要大于 1G；驱动设备使用 virtio-blk/net PCI；内核已开启
+`CONFIG_SMP=y`、`CONFIG_NR_CPUS=64`，可用 `-smp 2`）：
 
 ```bash
-qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 1 \
+qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 2 \
   -drive file=fs-la.img,if=none,format=raw,id=x0 \
   -device virtio-blk-pci,drive=x0 \
   -no-reboot -device virtio-net-pci,netdev=net0 \
@@ -112,7 +120,10 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 1 \
 ```
 
 其中 `fs-rv.img` / `fs-la.img` 为评测提供的 EXT4 测试镜像（根目录含
-`*_testcode.sh` 与 `busybox` 等文件）。
+`*_testcode.sh` 与 `busybox` 等文件；官方 pre-20250615 镜像根目录下为
+`/glibc`、`/musl` 两套测试根，init 会依次全部运行）。可选第二块
+`disk.img` 不含测试脚本时会被自动跳过；RISC-V 与 LoongArch 两种盘序均已
+实测通过。
 
 ## 3. 测试镜像扫描与执行格式
 
@@ -127,30 +138,43 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 1 \
      子目录中（`init` 会递归检查根目录及最多两级子目录并收集全部测试根）；
    其它可选盘（如 `disk.img`）不含脚本，不会干扰选择；
 3. 对每个测试根分别 fork worker 进程并 `chroot` 到该根：创建 `/bin`、`/dev`、
-   `/tmp`、`/var/tmp` 等目录和 `/etc/passwd`、`/etc/hosts` 等最小文件，
-   设置 `/bin/sh` `/bin/bash` `/bin/busybox` 链接，补齐 glibc `/lib64`、
-   `/usr/lib64` 与 musl `ld-musl-*` 动态加载器兼容链接；PID 1 自身留在
-   chroot 外，从而可以在一次启动中依次运行 `/musl` 和 `/glibc` 两套测试；
-4. 在 worker 的 chroot 内挂载 proc/sys/devtmpfs/tmpfs/devpts，执行
-   `/busybox --install -s /bin` 安装常用 applet 链接，并用 ioctl 拉起
-   loopback 网卡 `lo`（供 iperf/netperf 使用 127.0.0.1）；同时把内置的
-   4MB 空白 FAT 镜像通过 loop0 暴露为 `/dev/vda2`，使 basic 测例中的
-   mount/umount（vfat）能够通过；
+   `/tmp`、`/var/tmp`、`/dev/shm` 等目录和 `/etc/passwd`、`/etc/hosts`、
+   `/etc/protocols`、`/etc/services` 等最小文件，设置 `/bin/sh` `/bin/bash`
+   `/bin/busybox` 链接；递归把所有 `.sh` 设为可执行并给缺少 `#!` 的脚本补充
+   `#!/bin/sh`；补齐 glibc `/lib64`、`/usr/lib64` 与 musl `ld-musl-*`（包括
+   LoongArch 的 `/lib64/ld-musl-loongarch-lp64d.so.1`）动态加载器兼容链接；
+   官方 pre-20250615 musl 镜像中的 basic 测试实际是 glibc 动态程序，init 会
+   从同盘 `/glibc/lib` 复制 loader/libc/libm 到 musl 根使其可运行；同时内嵌
+   `libgcc_s.so.1` 解决官方镜像缺少 pthread_cancel 运行库的问题；PID 1 自身
+   留在 chroot 外，从而可以在一次启动中依次运行 `/musl` 和 `/glibc` 两套测试；
+4. 在 worker 的 chroot 内挂载 proc/sys/devtmpfs/tmpfs/devpts（在挂载
+   devtmpfs 后重新创建 `/dev/shm`、`/dev/pts` 并挂载 tmpfs/devpts），执行
+   `/busybox --install -s /bin` 安装常用 applet 链接；用 ioctl 拉起 loopback
+   `lo`，并从 `/sys/class/net` 枚举非 loopback 接口配置静态 IPv4 地址
+   10.0.2.15/24（解决 glibc `getaddrinfo(AI_ADDRCONFIG)` 下 netperf 无法解析
+   127.0.0.1 的问题）；同时把内置的 4MB 空白 FAT 镜像通过 loop0 暴露为
+   `/dev/vda2`，使 basic 测例中的 mount/umount（vfat）能够通过；
 5. 在测试根内扫描所有 `*_testcode.sh`，按优先级串行运行：
    先 basic、busybox、lua、libctest、libcbench、lmbench、cyclictest、
    iperf、netperf，再 unixbench、iozone、ltp（未知脚本放最后）；若测试根为
    `/musl` 或 `/glibc`，超时补打 END 标记时会自动附加相应 `-musl` /
-   `-glibc` 后缀；
+   `-glibc` 后缀；对 LTP 使用等价格式但更健壮的 runner：在
+   `/ltp/testcases/bin` 目录中运行并设置 PATH，每个测例通过 `setsid` 在独立
+   会话中运行并有 8 秒超时，避免官方脚本因执行辅助二进制 `cgroup_fj_proc`
+   （无限等待信号）或 `kill(0, ...)` 等测例误杀 runner 而卡死；
 6. 对每个脚本用 `/busybox sh <script>` 在独立进程组中运行，父进程通过 pipe
    实时转发 stdout/stderr 到串口，同时检测 `#### OS COMP TEST GROUP END `
    标记；超时或脚本异常退出时杀掉整个进程组并补打 END 标记，避免一个测试
-   卡死影响后续测试点；
+   卡死影响后续测试点（lmbench 20 分钟、unixbench 20 分钟、iozone 15 分钟、
+   ltp 20 分钟，其余 2~5 分钟）；
 7. 全部测试结束后调用 `reboot(LINUX_REBOOT_CMD_POWER_OFF)`，若平台不支持则
    尝试 `RESTART`，配合评测参数 `-no-reboot` 使 QEMU 退出。
 
 ## 4. 开源来源与许可
 
 - Linux kernel 6.12.123（GPL-2.0）：<https://www.kernel.org/>
+- GCC libgcc_s.so.1 运行时库（GCC Runtime Library Exception）：从交叉工具链
+  提取并内嵌，供官方镜像 pthread_cancel/pthread_exit 测试使用
 - QEMU（GPL-2.0，仅用于测试，不随内核分发）
 - 赛题测试集与说明：<https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025>
 - 工具链参考：<https://github.com/zhouzhouyi-hub/os-contest-image>
