@@ -137,6 +137,46 @@ reboot: Power down
 - 使用 `-smp 2` 时 UP 内核同样正常启动、完成测试并关机（仅使用 CPU0），
   兼容评测机可能传入的多核参数。
 
+### 4.1 官方嵌套目录布局兼容性测试（`/musl` + `/glibc`）
+
+针对官方 2025 pre-20250615 镜像把测试放在 `/musl`、`/glibc` 子目录的布局，
+新增自建测试镜像：根目录无 `*_testcode.sh`，在 `/glibc` 和 `/musl` 两个子
+目录内分别放置静态 busybox 及 `basic_testcode.sh`、`smoke_testcode.sh`
+（脚本输出带 `-glibc` / `-musl` 后缀的官方格式标记，并调用 `sleep`/`pwd`）。
+
+使用重新构建并在真实 QEMU 11.2 上验证的 `kernel-rv` / `kernel-la`，双架构
+关键输出一致：
+
+```
+[init] test root: /mnt/glibc
+[init] running basic_testcode.sh
+#### OS COMP TEST GROUP START basic-glibc ####
+glibc root test ok
+#### OS COMP TEST GROUP END basic-glibc ####
+[init] running smoke_testcode.sh
+#### OS COMP TEST GROUP START smoke-glibc ####
+/
+#### OS COMP TEST GROUP END smoke-glibc ####
+[init] test root: /mnt/musl
+[init] running basic_testcode.sh
+#### OS COMP TEST GROUP START basic-musl ####
+musl root test ok
+#### OS COMP TEST GROUP END basic-musl ####
+[init] running smoke_testcode.sh
+#### OS COMP TEST GROUP START smoke-musl ####
+/
+#### OS COMP TEST GROUP END smoke-musl ####
+[init] all test scripts complete, powering off
+reboot: Power down
+```
+
+- RISC-V64：QEMU 退出码 0；旧布局（脚本直接位于根目录）回归通过。
+- LoongArch64：QEMU 退出码 0；旧布局回归通过。
+- 说明：每个测试根在独立 worker 进程中 `chroot` 运行，PID 1 留在 chroot
+  原命名空间负责遍历 `/mnt` 下多个测试根，因此 `/musl` 与 `/glibc` 可在
+  一次启动中全部执行；若测试根为 `/musl` 或 `/glibc`，超时补打 END 标记时
+  会自动附带相应后缀。
+
 ## 5. 双平台对比与性能数据
 
 | 指标 | RISC-V64 | LoongArch64 |
@@ -156,8 +196,10 @@ reboot: Power down
    本地测试镜像略有差异，本项目 init 已通过补齐 `/lib64`、`/usr/lib64`、
    `/usr/lib` 下的 loader/libc 链接及 musl `ld-musl-*` 链接兼容；若评测镜像
    采用其它布局，符号链接不存在时会被忽略，不影响静态程序和已有动态布局。
-2. 评测中 `disk.img` 可选第二块盘会出现在 `/dev/vdb`；init 通过扫描根目录
-   `*_testcode.sh` 选择真正的测试盘，不会误挂 `disk.img`。
+2. 评测中 `disk.img` 可选第二块盘会出现在 `/dev/vdb`；init 通过递归扫描
+   根目录及最多两级子目录中的 `*_testcode.sh` 选择真正的测试盘，不会误挂
+   `disk.img`；同时兼容旧式根目录布局与官方 pre-20250615 的 `/musl`、
+   `/glibc` 子目录布局。
 3. README 示例中 LoongArch `-device virtio-blk-pci,...,bus=virtio-mmio-bus.0`
    在标准 QEMU 9.2.1 中会报 `Bus 'virtio-mmio-bus.0' not found`（标准
    loongarch virt 使用 PCI），因此实际可用命令不应指定不存在的 virtio-mmio

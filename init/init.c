@@ -376,8 +376,13 @@ struct dirent64 {
 
 #define MAX_SCRIPTS 32
 #define MAX_NAME 128
+#define MAX_ROOTS 8
 static char scripts[MAX_SCRIPTS][MAX_NAME];
 static int nscripts;
+static char roots[MAX_ROOTS][256];
+static int nroots;
+static char chroot_root[256];
+static const char *group_suffix = "";
 
 /* Scan a directory (path) for *_testcode.sh files.  Returns count. */
 static int scan_scripts(const char *dir)
@@ -407,6 +412,78 @@ static int scan_scripts(const char *dir)
     }
     xclose(fd);
     return nscripts;
+}
+
+/* Discover test roots: either the mounted filesystem root itself contains
+ * *_testcode.sh, or (as in the official 2025 pre-20250615 images) the
+ * tests live in immediate subdirectories such as /musl and /glibc. */
+static void add_test_root(const char *path)
+{
+    int i;
+    for (i = 0; i < nroots; i++)
+        if (seq(roots[i], path) == 0)
+            return;
+    if (nroots < MAX_ROOTS)
+        copy_str(roots[nroots++], path, sizeof(roots[0]));
+}
+
+static void find_test_roots_rec(const char *base, int depth)
+{
+    char dbuf[4096];
+    long fd;
+    if (scan_scripts(base) > 0) {
+        add_test_root(base);
+        return;
+    }
+    if (depth >= 2)
+        return;
+    fd = xopen(base, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0)
+        return;
+    for (;;) {
+        long n = sc3(NR_getdents64, fd, (long)dbuf, sizeof(dbuf));
+        if (n <= 0)
+            break;
+        long pos = 0;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(dbuf + pos);
+            const char *name = d->d_name;
+            if (name[0] != '.' && (d->d_type == 4 || d->d_type == 0)) {
+                char child[256];
+                copy_str(child, base, sizeof(child));
+                u64 l = slen(child);
+                if (l + 1 < sizeof(child))
+                    child[l++] = '/';
+                copy_str(child + l, name, sizeof(child) - l);
+                find_test_roots_rec(child, depth + 1);
+            }
+            if (d->d_reclen == 0)
+                break;
+            pos += d->d_reclen;
+        }
+    }
+    xclose(fd);
+}
+
+static void find_test_roots(const char *base)
+{
+    nroots = 0;
+    find_test_roots_rec(base, 0);
+}
+
+static void sort_roots(void)
+{
+    int i, j;
+    for (i = 0; i < nroots; i++) {
+        for (j = i + 1; j < nroots; j++) {
+            if (seq(roots[j], roots[i]) < 0) {
+                char tmp[256];
+                copy_str(tmp, roots[i], sizeof(tmp));
+                copy_str(roots[i], roots[j], sizeof(roots[i]));
+                copy_str(roots[j], tmp, sizeof(roots[j]));
+            }
+        }
+    }
 }
 
 static int script_priority(const char *name)
@@ -481,6 +558,13 @@ static void group_name(const char *script, char *out, u64 cap)
         take = cap - 1;
     memcpy(out, script, take);
     out[take] = 0;
+    if (group_suffix[0]) {
+        u64 l = slen(out), sl = slen(group_suffix);
+        if (l + sl + 1 > cap)
+            sl = cap > l + 1 ? cap - l - 1 : 0;
+        memcpy(out + l, group_suffix, sl);
+        out[l + sl] = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -500,7 +584,24 @@ static const char *envp[] = {
     0,
 };
 
-static void setup_chroot(void)
+static char rp_bufs[8][256];
+static int rp_idx;
+
+static const char *rp(const char *sub)
+{
+    char *b = rp_bufs[rp_idx++ & 7];
+    u64 l = 0;
+    const char *p = chroot_root;
+    while (*p && l + 1 < 256)
+        b[l++] = *p++;
+    p = sub;
+    while (*p && l + 1 < 256)
+        b[l++] = *p++;
+    b[l] = 0;
+    return b;
+}
+
+static int setup_chroot(const char *root)
 {
     static const char *dirs[] = {
         "/proc", "/sys", "/dev", "/dev/pts", "/dev/shm",
@@ -508,94 +609,97 @@ static void setup_chroot(void)
         "/etc", "/root", "/usr", "/usr/bin", "/usr/sbin",
     };
     int i;
-    char p[256];
 
-    for (i = 0; i < (int)(sizeof(dirs) / sizeof(dirs[0])); i++) {
-        copy_str(p, "/mnt", sizeof(p));
-        u64 l = slen(p), j = 0;
-        while (dirs[i][j] && l + 1 < sizeof(p))
-            p[l++] = dirs[i][j++];
-        p[l] = 0;
-        xmkdir(p, 0755);
-    }
+    copy_str(chroot_root, root, sizeof(chroot_root));
+    if (ends_with(chroot_root, "/musl"))
+        group_suffix = "-musl";
+    else if (ends_with(chroot_root, "/glibc"))
+        group_suffix = "-glibc";
+    else
+        group_suffix = "";
+
+    for (i = 0; i < (int)(sizeof(dirs) / sizeof(dirs[0])); i++)
+        xmkdir(rp(dirs[i]), 0755);
 
     /* Provide standard shell names even if the image only has /busybox. */
-    if (exists("/mnt/busybox")) {
-        xsymlink("/busybox", "/mnt/bin/sh");
-        xsymlink("/busybox", "/mnt/bin/bash");
-        xsymlink("/busybox", "/mnt/bin/busybox");
+    if (exists(rp("/busybox"))) {
+        xsymlink("/busybox", rp("/bin/sh"));
+        xsymlink("/busybox", rp("/bin/bash"));
+        xsymlink("/busybox", rp("/bin/busybox"));
     }
 
     /* Compatibility for prebuilt glibc/musl test images. */
-    if (exists("/mnt/lib/ld-linux-loongarch-lp64d.so.1")) {
-        xmkdir("/mnt/lib64", 0755);
+    if (exists(rp("/lib/ld-linux-loongarch-lp64d.so.1"))) {
+        xmkdir(rp("/lib64"), 0755);
         xsymlink("/lib/ld-linux-loongarch-lp64d.so.1",
-                 "/mnt/lib64/ld-linux-loongarch-lp64d.so.1");
-        xsymlink("/lib/libc.so.6", "/mnt/lib64/libc.so.6");
-        xsymlink("/lib/libm.so.6", "/mnt/lib64/libm.so.6");
+                 rp("/lib64/ld-linux-loongarch-lp64d.so.1"));
+        xsymlink("/lib/libc.so.6", rp("/lib64/libc.so.6"));
+        xsymlink("/lib/libm.so.6", rp("/lib64/libm.so.6"));
     }
-    if (exists("/mnt/lib64/ld-linux-loongarch-lp64d.so.1")) {
+    if (exists(rp("/lib64/ld-linux-loongarch-lp64d.so.1"))) {
         xsymlink("/lib64/ld-linux-loongarch-lp64d.so.1",
-                 "/mnt/lib/ld-linux-loongarch-lp64d.so.1");
-        xsymlink("/lib64/libc.so.6", "/mnt/lib/libc.so.6");
-        xsymlink("/lib64/libm.so.6", "/mnt/lib/libm.so.6");
+                 rp("/lib/ld-linux-loongarch-lp64d.so.1"));
+        xsymlink("/lib64/libc.so.6", rp("/lib/libc.so.6"));
+        xsymlink("/lib64/libm.so.6", rp("/lib/libm.so.6"));
     }
     /* LoongArch glibc's built-in search path is /usr/lib64. */
-    xmkdir("/mnt/usr/lib", 0755);
-    xmkdir("/mnt/usr/lib64", 0755);
-    if (exists("/mnt/lib/ld-linux-loongarch-lp64d.so.1")) {
+    xmkdir(rp("/usr/lib"), 0755);
+    xmkdir(rp("/usr/lib64"), 0755);
+    if (exists(rp("/lib/ld-linux-loongarch-lp64d.so.1"))) {
         xsymlink("/lib/ld-linux-loongarch-lp64d.so.1",
-                 "/mnt/usr/lib64/ld-linux-loongarch-lp64d.so.1");
-        xsymlink("/lib/libc.so.6", "/mnt/usr/lib64/libc.so.6");
-        xsymlink("/lib/libm.so.6", "/mnt/usr/lib64/libm.so.6");
-        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib64/libpthread.so.0");
-        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib64/libdl.so.2");
-        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib64/libgcc_s.so.1");
+                 rp("/usr/lib64/ld-linux-loongarch-lp64d.so.1"));
+        xsymlink("/lib/libc.so.6", rp("/usr/lib64/libc.so.6"));
+        xsymlink("/lib/libm.so.6", rp("/usr/lib64/libm.so.6"));
+        xsymlink("/lib/libpthread.so.0", rp("/usr/lib64/libpthread.so.0"));
+        xsymlink("/lib/libdl.so.2", rp("/usr/lib64/libdl.so.2"));
+        xsymlink("/lib/libgcc_s.so.1", rp("/usr/lib64/libgcc_s.so.1"));
     }
-    if (exists("/mnt/lib/ld-linux-riscv64-lp64d.so.1")) {
+    if (exists(rp("/lib/ld-linux-riscv64-lp64d.so.1"))) {
         xsymlink("/lib/ld-linux-riscv64-lp64d.so.1",
-                 "/mnt/usr/lib64/ld-linux-riscv64-lp64d.so.1");
+                 rp("/usr/lib64/ld-linux-riscv64-lp64d.so.1"));
         xsymlink("/lib/ld-linux-riscv64-lp64d.so.1",
-                 "/mnt/usr/lib/ld-linux-riscv64-lp64d.so.1");
-        xsymlink("/lib/libc.so.6", "/mnt/usr/lib64/libc.so.6");
-        xsymlink("/lib/libc.so.6", "/mnt/usr/lib/libc.so.6");
-        xsymlink("/lib/libm.so.6", "/mnt/usr/lib64/libm.so.6");
-        xsymlink("/lib/libm.so.6", "/mnt/usr/lib/libm.so.6");
-        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib64/libpthread.so.0");
-        xsymlink("/lib/libpthread.so.0", "/mnt/usr/lib/libpthread.so.0");
-        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib64/libdl.so.2");
-        xsymlink("/lib/libdl.so.2", "/mnt/usr/lib/libdl.so.2");
-        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib64/libgcc_s.so.1");
-        xsymlink("/lib/libgcc_s.so.1", "/mnt/usr/lib/libgcc_s.so.1");
+                 rp("/usr/lib/ld-linux-riscv64-lp64d.so.1"));
+        xsymlink("/lib/libc.so.6", rp("/usr/lib64/libc.so.6"));
+        xsymlink("/lib/libc.so.6", rp("/usr/lib/libc.so.6"));
+        xsymlink("/lib/libm.so.6", rp("/usr/lib64/libm.so.6"));
+        xsymlink("/lib/libm.so.6", rp("/usr/lib/libm.so.6"));
+        xsymlink("/lib/libpthread.so.0", rp("/usr/lib64/libpthread.so.0"));
+        xsymlink("/lib/libpthread.so.0", rp("/usr/lib/libpthread.so.0"));
+        xsymlink("/lib/libdl.so.2", rp("/usr/lib64/libdl.so.2"));
+        xsymlink("/lib/libdl.so.2", rp("/usr/lib/libdl.so.2"));
+        xsymlink("/lib/libgcc_s.so.1", rp("/usr/lib64/libgcc_s.so.1"));
+        xsymlink("/lib/libgcc_s.so.1", rp("/usr/lib/libgcc_s.so.1"));
     }
-    if (exists("/mnt/lib/libc.so")) {
+    if (exists(rp("/lib/libc.so"))) {
         /* musl uses libc.so itself as the dynamic loader; images built by
          * the testsuite Makefile only copy libc.so, so expose the usual
          * ld-musl names as symlinks. */
-        xsymlink("libc.so", "/mnt/lib/ld-musl-riscv64.so.1");
-        xsymlink("libc.so", "/mnt/lib/ld-musl-riscv64-sf.so.1");
-        xsymlink("libc.so", "/mnt/lib/ld-musl-loongarch64.so.1");
-        xsymlink("libc.so", "/mnt/lib/ld-musl-loongarch64-lp64d.so.1");
-        xsymlink("libc.so", "/mnt/lib64/ld-musl-loongarch64.so.1");
-        xsymlink("libc.so", "/mnt/lib64/ld-musl-loongarch64-lp64d.so.1");
+        xsymlink("libc.so", rp("/lib/ld-musl-riscv64.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-riscv64-sf.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-loongarch64.so.1"));
+        xsymlink("libc.so", rp("/lib/ld-musl-loongarch64-lp64d.so.1"));
+        xsymlink("libc.so", rp("/lib64/ld-musl-loongarch64.so.1"));
+        xsymlink("libc.so", rp("/lib64/ld-musl-loongarch64-lp64d.so.1"));
     }
 
     /* Minimal /etc files used by libc and shell tools. */
-    write_file("/mnt/etc/passwd",
+    write_file(rp("/etc/passwd"),
                "root:x:0:0:root:/root:/bin/sh\n"
                "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n");
-    write_file("/mnt/etc/group", "root:x:0:\nnogroup:x:65534:\n");
-    write_file("/mnt/etc/hosts",
+    write_file(rp("/etc/group"), "root:x:0:\nnogroup:x:65534:\n");
+    write_file(rp("/etc/hosts"),
                "127.0.0.1 localhost\n"
                "::1 localhost ip6-localhost ip6-loopback\n");
-    write_file("/mnt/etc/resolv.conf", "nameserver 10.0.2.3\n");
-    write_file("/mnt/etc/nsswitch.conf",
+    write_file(rp("/etc/resolv.conf"), "nameserver 10.0.2.3\n");
+    write_file(rp("/etc/nsswitch.conf"),
                "passwd: files\ngroup: files\nhosts: files dns\n");
-    write_file("/mnt/etc/hostname", "oscomp\n");
+    write_file(rp("/etc/hostname"), "oscomp\n");
 
-    if (sc1(NR_chroot, (long)"/mnt") < 0) {
-        puts1("[init] chroot failed\n");
-        return;
+    if (sc1(NR_chroot, (long)chroot_root) < 0) {
+        puts1("[init] chroot failed: ");
+        puts1(chroot_root);
+        puts1("\n");
+        return -1;
     }
     sc1(NR_chdir, (long)"/");
 
@@ -614,6 +718,7 @@ static void setup_chroot(void)
     /* Loop block device (major 7, minor 0) is attached to our vfat image;
      * expose it at /dev/vda2 for the basic mount/umount tests. */
     sc4(NR_mknodat, AT_FDCWD, (long)"/dev/vda2", S_IFBLK | 0660, 0x700);
+    return 0;
 }
 
 /* Attach the embedded 4MB FAT image to /dev/loop0 and expose it as
@@ -835,59 +940,9 @@ static void run_one_script(const char *script)
 /* entry                                                              */
 /* ------------------------------------------------------------------ */
 
-static void init_main(void)
+static void run_tests_in_chroot(void)
 {
-    static const char *devs[] = {
-        "/dev/vda", "/dev/vdb", "/dev/vdc", "/dev/sda", "/dev/sdb",
-        "/dev/vda1", "/dev/vdb1",
-    };
     int i;
-    const char *root_dev = 0;
-
-    xmkdir("/proc", 0755);
-    xmount("proc", "/proc", "proc", 0, 0);
-    xmkdir("/sys", 0755);
-    xmount("sysfs", "/sys", "sysfs", 0, 0);
-    xmkdir("/dev", 0755);
-    xmount("devtmpfs", "/dev", "devtmpfs", 0, 0);
-    xmkdir("/tmp", 0777);
-    xmount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
-    setup_vfat_loop();
-
-    sc2(NR_sethostname, (long)"oscomp", 6);
-
-    xmkdir("/mnt", 0755);
-    for (i = 0; i < (int)(sizeof(devs) / sizeof(devs[0])); i++) {
-        long mr = xmount(devs[i], "/mnt", "ext4", 0, 0);
-        if (mr == 0) {
-            int ns = scan_scripts("/mnt");
-            if (ns > 0) {
-                root_dev = devs[i];
-                break;
-            }
-            puts1("[init] mounted ");
-            puts1(devs[i]);
-            puts1(" but no test scripts\n");
-            xumount("/mnt");
-        } else {
-            puts1("[init] mount ");
-            puts1(devs[i]);
-            puts1(" failed: ");
-            put_uint(mr);
-            puts1("\n");
-        }
-    }
-
-    if (!root_dev) {
-        puts1("[init] no EXT4 test image found\n");
-        sc4(NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
-            LINUX_REBOOT_CMD_POWER_OFF, 0);
-        sleep_forever();
-        return;
-    }
-
-    setup_chroot();
-
     /* Install busybox applet symlinks (sleep, cp, kill, ...). */
     {
         long pid = xfork();
@@ -933,6 +988,99 @@ static void init_main(void)
         sort_scripts();
         for (i = 0; i < nscripts; i++) {
             run_one_script(scripts[i]);
+        }
+    }
+}
+
+static void init_main(void)
+{
+    static const char *devs[] = {
+        "/dev/vda", "/dev/vdb", "/dev/vdc", "/dev/sda", "/dev/sdb",
+        "/dev/vda1", "/dev/vdb1",
+    };
+    int i;
+    const char *root_dev = 0;
+
+    xmkdir("/proc", 0755);
+    xmount("proc", "/proc", "proc", 0, 0);
+    xmkdir("/sys", 0755);
+    xmount("sysfs", "/sys", "sysfs", 0, 0);
+    xmkdir("/dev", 0755);
+    xmount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    xmkdir("/tmp", 0777);
+    xmount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
+    setup_vfat_loop();
+
+    sc2(NR_sethostname, (long)"oscomp", 6);
+
+    xmkdir("/mnt", 0755);
+    for (i = 0; i < (int)(sizeof(devs) / sizeof(devs[0])); i++) {
+        long mr = xmount(devs[i], "/mnt", "ext4", 0, 0);
+        if (mr == 0) {
+            find_test_roots("/mnt");
+            if (nroots > 0) {
+                root_dev = devs[i];
+                sort_roots();
+                break;
+            }
+            puts1("[init] mounted ");
+            puts1(devs[i]);
+            puts1(" but no test scripts\n");
+            xumount("/mnt");
+        } else {
+            puts1("[init] mount ");
+            puts1(devs[i]);
+            puts1(" failed: ");
+            put_uint(mr);
+            puts1("\n");
+        }
+    }
+
+    if (!root_dev) {
+        puts1("[init] no EXT4 test image found\n");
+        sc4(NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_POWER_OFF, 0);
+        sleep_forever();
+        return;
+    }
+
+    bring_up_lo();
+
+    /* Run each discovered test root in its own chroot worker process so that
+     * official images containing /musl and /glibc subdirectories can both be
+     * tested in one boot while PID 1 stays outside chroot. */
+    for (i = 0; i < nroots; i++) {
+        char rootpath[256];
+        long wpid;
+        int st;
+        copy_str(rootpath, roots[i], sizeof(rootpath));
+        puts1("[init] test root: ");
+        puts1(rootpath);
+        puts1("\n");
+
+        wpid = xfork();
+        if (wpid == 0) {
+            sc3(NR_setpgid, 0, 0, 0);
+            if (setup_chroot(rootpath) != 0)
+                xexit(1);
+            run_tests_in_chroot();
+            xexit(0);
+        }
+        if (wpid < 0) {
+            puts1("[init] fork worker failed\n");
+            continue;
+        }
+        sc3(NR_setpgid, wpid, wpid, 0);
+        for (;;) {
+            long r = xwait4(wpid, &st, 0);
+            if (r == wpid || r < 0)
+                break;
+        }
+        sc2(NR_kill, -wpid, SIGKILL);
+        for (;;) {
+            long r = xwait4(-1, &st, WNOHANG);
+            if (r <= 0)
+                break;
         }
     }
 

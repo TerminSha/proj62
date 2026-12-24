@@ -14,7 +14,7 @@
 ## 3. 自研 init 测试运行器
 - 挂载 proc/sys/devtmpfs/tmpfs，探测 ext4 测试盘（自动避开可选 disk.img）
 - chroot、最小 /etc 与 /bin、busybox applet 安装、loopback 拉起
-- 扫描并按优先级运行 12 组 `*_testcode.sh`
+- 自动发现测试根（根目录或官方 `/musl`、`/glibc` 子目录），worker chroot 后按优先级运行 `*_testcode.sh`
 - pipe 实时转发输出、检测 END 标记、按组超时、进程组清理、失败补打 END
 - 结束时 poweroff / restart，保证 QEMU 自动退出
 

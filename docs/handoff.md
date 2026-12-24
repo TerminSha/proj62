@@ -26,9 +26,14 @@
   - 拉起 loopback 网卡 `lo`，支持 iperf/netperf 的 127.0.0.1 测试；
   - 通过 loop0 + 内嵌 `assets/vfat.img` 暴露 `/dev/vda2`，使 basic 的
     mount/umount（vfat）测例通过；
-  - 扫描根目录 `*_testcode.sh`，按优先级串行运行（basic、busybox、lua、
-    libctest、libcbench、lmbench、cyclictest、iperf、netperf、unixbench、
-    iozone、ltp）；
+  - 自动发现测试根：兼容旧镜像根目录直接有脚本，以及官方 2025 pre-20250615
+    镜像把测试放在 `/musl`、`/glibc` 子目录的布局（递归根目录及最多两级
+    子目录收集所有测试根）；
+  - PID 1 保持在 chroot 外，对每个测试根 fork worker 并 chroot 运行，因此
+    一次启动可依次运行 `/musl` 与 `/glibc` 两套测试；每个 worker 内按优先级
+    串行运行 `*_testcode.sh`（basic、busybox、lua、libctest、libcbench、
+    lmbench、cyclictest、iperf、netperf、unixbench、iozone、ltp），超时补打
+    END 时按测试根自动附加 `-musl`/`-glibc` 后缀；
   - 实时转发子进程 stdout/stderr 到串口，检测 `#### OS COMP TEST GROUP END `
     标记，按组超时并杀掉整个进程组，超时/异常退出时补打 END 标记；
   - 测试结束调用 `reboot(POWER_OFF)` / `RESTART`，使 QEMU 自动退出。
@@ -44,7 +49,7 @@
   - `docs/slides.md`：进展汇报幻灯片提纲；
   - `docs/proj62-competition-info.md`：赛题页面完整信息整理；
   - 本文件：交接说明。
-- Git 提交记录：当前已有 8 次有实际开发内容的提交（加上本文档更新后将更多）。
+- Git 提交记录：已满足不少于 8 次有实际开发内容的提交要求（当前 11+ 次）。
 
 ## 2. 已实测通过的部分
 
@@ -62,13 +67,23 @@
   - basic 32/32 功能通过（含 mount/umount）；动态 glibc 通过；
   - `hwclock` 仍失败（见未完成清单）。
   - 已验证 `-smp 2` 下 UP 内核可正常启动并完成测试（仅使用 CPU0）。
+- **官方测试盘嵌套布局兼容性**（新增修复并实测）：
+  - 使用 QEMU 11.2 在 HOST 上验证新构建的 `kernel-rv`/`kernel-la`；
+  - 自建 A/B 测试镜像：根目录不含脚本，`/glibc` 与 `/musl` 子目录各含静态
+    busybox 和 `basic_testcode.sh`/`smoke_testcode.sh`；
+  - RISC-V 与 LoongArch 均正确输出 `[init] test root: /mnt/glibc` ->
+    `[init] test root: /mnt/musl`，两套测试组的 START/END 标记完整、脚本中
+    `sleep`/`pwd` 等 busybox applet 正常、最后 `reboot: Power down` 且
+    QEMU 退出码 0；
+  - 同时回归测试旧布局（脚本直接在根目录）双架构均通过。
 
 ## 3. 未完成 / 需要继续处理的事项（按优先级）
 
 ### P0：用官方完整初赛测例镜像做双平台全量验证
 
-当前只使用了**自建综合镜像**验证了 basic、busybox、动态 glibc、smoke；
-尚未在官方 pre-2025 完整测试镜像上跑完 12 个测试组：
+官方 pre-20250615 的 `/musl`、`/glibc` 子目录布局兼容性已经修复并用嵌套
+合成镜像在双架构验证通过；但仍需在**官方完整测试镜像**上跑完 12 个测试组
+（含 glibc/musl 两套，共 24 组脚本）并核对评测输出：
 
 - basic（自建版本已通过，需用官方最终版镜像再确认）
 - busybox

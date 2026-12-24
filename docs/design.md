@@ -23,9 +23,10 @@ Linux 6.12.123 精简内核（双架构 minimal config，内嵌 initramfs）
         ▼
 挂载 proc/sys/devtmpfs/tmpfs
 探测 virtio/scsi 块设备上的 EXT4 测试镜像
-chroot 到测试镜像根目录，准备 /bin /etc /tmp 与 busybox applet
+发现测试根（根目录 /mnt，或官方镜像的 /mnt/musl、/mnt/glibc 子目录）
+对每个测试根 fork worker -> chroot -> 准备 /bin /etc /tmp 与 busybox applet
 拉起 lo 网卡
-扫描并串行执行所有 *_testcode.sh（busybox sh）
+在各测试根内扫描并串行执行所有 *_testcode.sh（busybox sh）
         │
         ▼
 实时转发输出到串口 + 监控结束标记 + 超时控制/清理进程组
@@ -76,20 +77,25 @@ reboot(POWER_OFF) / 重启，QEMU 退出
 asm-generic 系统调用号）：
 
 1. **挂载虚拟文件系统**：proc、sysfs、devtmpfs、tmpfs；
-2. **定位测试盘**：尝试 `/dev/vda`、`/dev/vdb`、`/dev/vdc`、`/dev/sda`、
-   `/dev/sdb` 及分区，挂载 ext4 后通过 `getdents64` 检查根目录是否存在
-   `*_testcode.sh`；这样即使评测同时挂载了 `disk.img`（x1 -> vdb）也能正确
-   选择测试盘；
-3. **准备 chroot 环境**：
+2. **定位测试盘与测试根**：尝试 `/dev/vda`、`/dev/vdb`、`/dev/vdc`、
+   `/dev/sda`、`/dev/sdb` 及分区，挂载 ext4 后通过 `getdents64` 检查根目录
+   及最多两级子目录是否存在 `*_testcode.sh`：
+   - 旧镜像：根目录直接有脚本，测试根为 `/mnt`；
+   - 官方 2025 pre-20250615 镜像：脚本位于 `/musl`、`/glibc` 子目录，
+     测试根分别为 `/mnt/musl`、`/mnt/glibc`，一次启动中依次全部运行；
+   这样即使评测同时挂载了 `disk.img`（x1 -> vdb）也能正确选择测试盘；
+3. **准备 worker chroot 环境**：
+   - PID 1 留在 chroot 外；对每个测试根 fork 一个 worker 进程，worker
+     `chroot` 到该测试根，从而可在一次启动中依次测试 `/musl` 与 `/glibc`；
    - 创建 `/proc /sys /dev /dev/pts /dev/shm /tmp /var/tmp /bin /sbin /etc
      /root /usr/...` 等目录；
    - 写入最小 `/etc/passwd`、`/etc/group`、`/etc/hosts`、`/etc/resolv.conf`、
      `/etc/nsswitch.conf`、`/etc/hostname`；
    - 建立 `/bin/sh`、`/bin/bash`、`/bin/busybox` -> `/busybox` 符号链接；
-   - `chroot("/mnt")` 后在 chroot 内重新挂载 proc/sys/devtmpfs/tmpfs/devpts；
+   - 在 chroot 内重新挂载 proc/sys/devtmpfs/tmpfs/devpts；
    - 执行 `/busybox --install -s /bin` 安装 sleep/cp/kill 等 applet 链接；
    - 使用 socket + ioctl(SIOCSIFFLAGS) 拉起 `lo` 网卡；
-4. **扫描与排序**：收集根目录 `*_testcode.sh`，按预设优先级排序（basic ->
+4. **扫描与排序**：在每个测试根内收集 `*_testcode.sh`，按预设优先级排序（basic ->
    busybox -> lua -> libctest -> libcbench -> lmbench -> cyclictest -> iperf ->
    netperf -> unixbench -> iozone -> ltp），保证即使评测总时长受限也能优先
    完成高价值/轻量测试；
@@ -217,7 +223,20 @@ asm-generic 系统调用号）：
       (block major 7, minor 0)。挂载后返回 0、umount 返回 0，mount/umount
       测例通过。
 
-12. **构建耗时与依赖**
+12. **官方 2025 pre-20250615 初赛镜像的 `/musl`、`/glibc` 子目录布局兼容**
+    - 现象：官方镜像把 12 组测试分别放在 EXT4 根目录下的 `/musl` 与 `/glibc`
+      子目录中（每个子目录都是一套完整测试根，含 `busybox`、`*_testcode.sh`、
+      `basic/`、`lib/` 等），旧版 `init.c` 只扫描挂载根目录 `/mnt`，因此会报
+      `mounted /dev/vda but no test scripts` 并跳过镜像。
+    - 解决：`init` 现在递归检查根目录及最多两级子目录，收集所有含
+      `*_testcode.sh` 的测试根（旧布局得到 `/mnt`，官方新布局得到
+      `/mnt/glibc` 与 `/mnt/musl`）；PID 1 自身不 chroot，对每个测试根 fork
+      一个 worker 进程并 `chroot` 到该根内完成目录/动态库链接准备、busybox
+      applet 安装、脚本扫描执行；worker 退出后 PID 1 清理并继续下一个测试根，
+      最后统一关机。这样一次启动即可依次运行 `/musl` 与 `/glibc` 两套测试；
+      超时补打 `END` 标记时也会根据测试根路径自动附加 `-musl`/`-glibc` 后缀。
+
+13. **构建耗时与依赖**
     - 最小化配置把内核控制在 ~6MB，并关闭模块；仓库同时附带预构建
       `kernel-rv`/`kernel-la`，在评测容器缺少内核构建依赖或时间紧张时可
       直接通过 `make all` 使用预构建镜像；`make rebuild` 可从

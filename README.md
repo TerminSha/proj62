@@ -120,20 +120,27 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 1 \
 
 1. 挂载 `/proc`、`/sys`、`/dev`（devtmpfs）、`/tmp`；
 2. 依次探测 `/dev/vda`、`/dev/vdb`、`/dev/vdc`、`/dev/sda` 等 virtio/scsi
-   块设备，尝试 `mount(..., "ext4", ...)`，选择根目录含 `*_testcode.sh` 的
-   文件系统；其它可选盘（如 `disk.img`）不会干扰选择；
-3. 对测试盘做最小初始化：创建 `/bin`、`/dev`、`/tmp`、`/var/tmp` 等目录和
-   `/etc/passwd`、`/etc/hosts` 等最小文件，设置 `/bin/sh` `/bin/bash`
-   `/bin/busybox` 链接，补齐 glibc `/lib64`、`/usr/lib64` 与 musl
-   `ld-musl-*` 动态加载器兼容链接，`chroot` 到测试盘根目录；
-4. 在 chroot 内挂载 proc/sys/devtmpfs/tmpfs/devpts，执行
+   块设备，尝试 `mount(..., "ext4", ...)`，选择包含 `*_testcode.sh` 的
+   文件系统；会同时兼容：
+   - 旧布局：脚本直接位于测试盘根目录；
+   - 官方 2025 pre-20250615 布局：测试脚本位于 `/musl` 与 `/glibc`
+     子目录中（`init` 会递归检查根目录及最多两级子目录并收集全部测试根）；
+   其它可选盘（如 `disk.img`）不含脚本，不会干扰选择；
+3. 对每个测试根分别 fork worker 进程并 `chroot` 到该根：创建 `/bin`、`/dev`、
+   `/tmp`、`/var/tmp` 等目录和 `/etc/passwd`、`/etc/hosts` 等最小文件，
+   设置 `/bin/sh` `/bin/bash` `/bin/busybox` 链接，补齐 glibc `/lib64`、
+   `/usr/lib64` 与 musl `ld-musl-*` 动态加载器兼容链接；PID 1 自身留在
+   chroot 外，从而可以在一次启动中依次运行 `/musl` 和 `/glibc` 两套测试；
+4. 在 worker 的 chroot 内挂载 proc/sys/devtmpfs/tmpfs/devpts，执行
    `/busybox --install -s /bin` 安装常用 applet 链接，并用 ioctl 拉起
    loopback 网卡 `lo`（供 iperf/netperf 使用 127.0.0.1）；同时把内置的
    4MB 空白 FAT 镜像通过 loop0 暴露为 `/dev/vda2`，使 basic 测例中的
    mount/umount（vfat）能够通过；
-5. 扫描根目录所有 `*_testcode.sh`，按优先级串行运行：
+5. 在测试根内扫描所有 `*_testcode.sh`，按优先级串行运行：
    先 basic、busybox、lua、libctest、libcbench、lmbench、cyclictest、
-   iperf、netperf，再 unixbench、iozone、ltp（未知脚本放最后）；
+   iperf、netperf，再 unixbench、iozone、ltp（未知脚本放最后）；若测试根为
+   `/musl` 或 `/glibc`，超时补打 END 标记时会自动附加相应 `-musl` /
+   `-glibc` 后缀；
 6. 对每个脚本用 `/busybox sh <script>` 在独立进程组中运行，父进程通过 pipe
    实时转发 stdout/stderr 到串口，同时检测 `#### OS COMP TEST GROUP END `
    标记；超时或脚本异常退出时杀掉整个进程组并补打 END 标记，避免一个测试
