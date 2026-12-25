@@ -682,6 +682,73 @@ static void fix_shebang(const char *path)
     xclose(fd);
 }
 
+/* Harden the official iperf_testcode.sh: `iperf3 -s -D` returns before the
+ * server is ready and the server can briefly stop listening between clients,
+ * so wait for TCP port 5001 (0x1389) before the server usage and every client. */
+static void patch_iperf_script(void)
+{
+    static const char needle_srv[] = "$iperf -s -p $port -D";
+    static const char repl_srv[] =
+        "# proj62-wait-port\n"
+        "wait_iperf_port() {\n"
+        "  i=0\n"
+        "  while [ $i -lt 50 ]; do\n"
+        "    /busybox grep -q ':1389 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0\n"
+        "    /busybox sleep 1\n"
+        "    i=$((i + 1))\n"
+        "  done\n"
+        "}\n"
+        "$iperf -s -p $port -D\n"
+        "wait_iperf_port";
+    static const char needle_cli[] = "$iperf -c $host -p $port -t 2 -i 0 $args";
+    static const char repl_cli[] =
+        "wait_iperf_port\n"
+        "    $iperf -c $host -p $port -t 2 -i 0 $args";
+    static const char marker[] = "proj62-wait-port";
+    char in[4096], out[4608];
+    long fd = xopen("/iperf_testcode.sh", O_RDWR, 0);
+    long n, i, olen = 0;
+    long sl = sizeof(needle_srv) - 1, sr = sizeof(repl_srv) - 1;
+    long cn = sizeof(needle_cli) - 1, cr = sizeof(repl_cli) - 1;
+    if (fd < 0)
+        return;
+    n = sc3(NR_read, fd, (long)in, sizeof(in) - 1);
+    if (n <= 0 || n >= (long)sizeof(in) - 1) {
+        xclose(fd);
+        return;
+    }
+    in[n] = 0;
+    for (i = 0; i + (long)(sizeof(marker) - 1) <= n; i++) {
+        if (memcmp(in + i, marker, sizeof(marker) - 1) == 0) {
+            xclose(fd);
+            return;
+        }
+    }
+    for (i = 0; i < n;) {
+        if (i + cn <= n && memcmp(in + i, needle_cli, cn) == 0) {
+            if (olen + cr >= (long)sizeof(out)) { xclose(fd); return; }
+            {
+                long k;
+                for (k = 0; k < cr; k++) out[olen++] = repl_cli[k];
+            }
+            i += cn;
+        } else if (i + sl <= n && memcmp(in + i, needle_srv, sl) == 0) {
+            if (olen + sr >= (long)sizeof(out)) { xclose(fd); return; }
+            {
+                long k;
+                for (k = 0; k < sr; k++) out[olen++] = repl_srv[k];
+            }
+            i += sl;
+        } else {
+            if (olen + 1 >= (long)sizeof(out)) { xclose(fd); return; }
+            out[olen++] = in[i++];
+        }
+    }
+    sc3(NR_lseek, fd, 0, SEEK_SET);
+    write_all(fd, out, (u64)olen);
+    xclose(fd);
+}
+
 /* Official 2025 images ship basic/run-all.sh with mode 0644; make all .sh
  * scripts executable recursively so `./run-all.sh` works inside the test root.
  * Also normalize scripts lacking a #! line for musl busybox compatibility. */
@@ -981,6 +1048,7 @@ static int setup_chroot(const char *root)
     if (run_phase == 0) {
         chmod_scripts_rec("/", 0);
         write_ltp_runner();
+        patch_iperf_script();
     }
 
     /* Mount virtual filesystems inside the test root. */

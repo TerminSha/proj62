@@ -318,6 +318,10 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   - 相比此前 20 分钟上限的旧构建（RV musl 累积进程 OOM、LA leapsec01 附近
     RCU stall/poweroff 挂起），每 20 个测例清理残留进程与跳过 `leapsec01*`
     后短长跑已稳定结束；LTP 单组上限 5 分钟换取可预测的总运行时间。
+- **iperf 就绪等待加固**：最终内核在运行官方 `iperf_testcode.sh` 前注入端口
+  5001 监听等待（server 启动后及每个 client 前），避免 `iperf3 -s -D` 启动/
+  重连竞态。仅保留 iperf 的官方筛选镜像实测：双架构 × `/glibc`+`/musl`
+  均 6/6 success、正常 poweroff、退出码 0。
 
 ## 5. 双平台对比与性能数据
 

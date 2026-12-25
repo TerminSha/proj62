@@ -306,7 +306,9 @@ asm-generic 系统调用号）：
       的 IPv4 地址，而 init 只拉起 `lo`。
     - init 枚举 `/sys/class/net` 对非 loopback 接口设置 10.0.2.15/24，并写入
       最小 `/etc/protocols`、`/etc/services`；netperf 5/5 项在 glibc/musl
-      双架构均通过且不再出现 `enable_enobufs` 警告。
+      双架构均通过且不再出现 `enable_enobufs` 警告。另对官方
+      `iperf_testcode.sh` 注入端口 5001 就绪等待（启动 server 后以及每个
+      客户端前等待监听端口出现），避免 `iperf3 -s -D` 启动/切换连接竞态。
 
 19. **/dev/shm 与高精度定时器**
     - 先创建 `/dev/shm` 再挂载 devtmpfs 会把目录覆盖掉，导致 cyclictest

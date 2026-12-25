@@ -41,6 +41,8 @@
     mount/umount（vfat）测例通过；
   - 为 lmbench 的 `lat_proc shell` 提供 `/code/lmbench_src/bin/build/lmbench_all`
     -> `/lmbench_all` 兼容路径；
+  - 对官方 `iperf_testcode.sh` 注入端口 5001 就绪等待，消除 server 启动/
+    重连竞态；
   - 将 LTP 官方 `ltp_testcode.sh` 替换为等价、带标记的限时 runner：在
     `/ltp/testcases/bin` 目录运行、设置 PATH、每个测例 8 秒超时，避免官方
     脚本直接执行辅助程序 `cgroup_fj_proc`（等待 SIGUSR1）导致整个 LTP 卡死；
