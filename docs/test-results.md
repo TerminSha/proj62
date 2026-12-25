@@ -323,6 +323,29 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   重连竞态。仅保留 iperf 的官方筛选镜像实测：双架构 × `/glibc`+`/musl`
   均 6/6 success、正常 poweroff、退出码 0。
 
+### 4.5 QEMU 9.2.1 官方版本回归（2026-12-25）
+
+- 在临时 Ubuntu 24.04 VM（10 vCPU / 10GB）内从官方工具链仓库源码编译并安装
+  QEMU 9.2.1（`riscv64-softmmu,loongarch64-softmmu`，启用 slirp，安装路径
+  `~/tools/qemu-9.2.1`）。
+- **RISC-V64**：QEMU 9.2.1，官方参数 `-machine virt -m 512M -smp 1 -bios default
+  -device virtio-blk-device,...bus=virtio-mmio-bus.0 -device virtio-net-device`；
+  官方筛选镜像（`/glibc` + `/musl`）轻量 8 组全部执行，退出码 0、
+  `reboot: Power down`：
+  - basic 32/32、busybox 0 fail、lua 9/9、libcbench 54 行、cyclictest 双根 4/4、
+    iperf 双根 6/6、netperf 双根 5/5；
+  - libctest：glibc 181 个 `Pass!`，musl 217 个（与 QEMU 11.2 下结果一致）。
+- **LoongArch64**：QEMU 9.2.1，`-m 2G -smp 2 -device virtio-blk-pci,drive=x0
+  -device virtio-net-pci`；同样 16 组完整执行并 `reboot: Power down`、退出码 0：
+  - basic 32/32、busybox 0 fail、lua 9/9、libcbench 54 行、iperf 双根 6/6、
+    netperf 双根 5/5；
+  - libctest：glibc 181 个 `Pass!`，musl 217 个；
+  - cyclictest：glibc 4/4；musl 因官方 musl 库 `sched_getparam` stub 仍为
+    0/4（1 个 success 行来自 kill hackbench）。
+- 说明：本阶段在 QEMU 9.2.1 下复测的是官方筛选镜像的轻量 8 组 × 双架构 ×
+  双根；完整重型 12 组仍在 QEMU 11.2/宿主环境完成，未在 VM 内 QEMU 9.2.1 下
+  重跑整小时级长跑。
+
 ## 5. 双平台对比与性能数据
 
 | 指标 | RISC-V64 | LoongArch64 |

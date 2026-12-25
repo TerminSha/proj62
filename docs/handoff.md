@@ -101,8 +101,10 @@
   cyclictest/unixbench 测试。
 - **双盘测试**：RISC-V 与 LoongArch 均验证 x0 空盘 + x1 官方测试盘、x0 官方
   盘 + x1 空盘两种顺序，init 均跳过无脚本盘并选中测试根。
-- **构建**：VM 内本地 `make rebuild` 与 Docker 容器内构建均成功，日志确认
-  两个补丁均自动应用。
+- **构建与 QEMU 9.2.1**：VM 内本地 `make rebuild` 与 Docker 容器内构建均成功，
+  日志确认两个补丁均自动应用；临时 Ubuntu VM 内已从源码编译安装 QEMU 9.2.1，
+  并在 QEMU 9.2.1 下复测双架构双根官方筛选镜像轻量 8 组全部通过（详见
+  `docs/test-results.md` 4.5 节）。
 
 ## 3. 已知环境限制（非内核缺陷）
 
