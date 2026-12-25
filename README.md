@@ -166,7 +166,8 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 2 \
    `-musl` / `-glibc` 后缀。对 LTP 使用等价格式但更健壮的 runner：在
    `/ltp/testcases/bin` 目录中运行并设置 PATH，每个测例通过
    `timeout -s KILL 8 setsid` 在独立会话中运行，每 20 个测例及结束时清理
-   残留的后台进程，并跳过会修改系统时间触发 RCU stall 的 `leapsec01*`；
+   残留的后台进程，并跳过会修改系统时间/触发 CPU stall 的
+   `leapsec01*`、`crash01*`、`crash02*`；
 6. 对每个脚本用 `/busybox sh <script>` 在独立进程组中运行，父进程通过 pipe
    实时转发 stdout/stderr 到串口，同时检测 `#### OS COMP TEST GROUP END `
    标记；超时或脚本异常退出时杀掉整个进程组并补打 END 标记，避免一个测试

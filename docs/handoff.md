@@ -46,8 +46,9 @@
   - 将 LTP 官方 `ltp_testcode.sh` 替换为等价、带标记的限时 runner：在
     `/ltp/testcases/bin` 目录运行、设置 PATH、每个测例 8 秒超时，避免官方
     脚本直接执行辅助程序 `cgroup_fj_proc`（等待 SIGUSR1）导致整个 LTP 卡死；
-    每 20 个测例及结束时清理遗留后台进程，并跳过 `leapsec01*` 以避免
-    LoongArch SMP TCG 下的 RCU stall/poweroff 挂起；
+    每 20 个测例及结束时清理遗留后台进程，并跳过 `leapsec01*`、
+    `crash01*`、`crash02*`（避免 LoongArch TCG 下 RCU stall/poweroff 挂起
+    及 QEMU 9.2.1 的 CPU0 卡死）；
   - 采用跨测试根阶段式调度：阶段 0 两个根先完成全部 8 个轻量组，随后依次
     是 unixbench、iozone、lmbench、ltp 各自跨根执行，避免长耗时 LTP 阻塞
     另一个测试根；
@@ -113,8 +114,13 @@
   - LoongArch64（`-m 2G -smp 2`）：basic 32/32、busybox 0 fail、lua 9/9、
     libctest glibc 181 / musl 217、libcbench 54 行、cyclictest glibc 4/4 /
     musl 0/4（官方 stub）、iperf 6/6、netperf 5/5；
-  - 两组均退出码 0、`reboot: Power down`。**注意：QEMU 9.2.1 下只复测了
-    轻量 8 组 × 双根，完整重型 12 组未在 QEMU 9.2.1 下整小时重跑。**
+  - 两组均退出码 0、`reboot: Power down`。
+  - 后续已在 QEMU 9.2.1 下用完整官方镜像验证：RISC-V 完整 24/24 组全部完成
+    （约 42 分钟，退出码 0、poweroff、无 OOM；LTP 两根 5 分钟截断 END）；
+    LoongArch 完整跑完 22/24 组后 `ltp-glibc` 在 `crash01` 触发 CPU0 RCU stall；
+    在 LTP runner 跳过 `crash01*`/`crash02*` 后，用 LTP-only 双根镜像复测
+    LoongArch 两根 LTP 均正常跳测、5 分钟超时补 END、无 stall/OOM、退出码 0
+    （详见 `docs/test-results.md` 4.5 节）。
 - **最终内核验证范围说明**：
   - 已实际验证：合成镜像阶段顺序、LTP 残留清理/`leapsec01` 跳过、官方筛选
     镜像轻量 8 组（双架构 × 双根）、LTP 5 分钟上限真实短跑（RV 554 文件、
@@ -180,7 +186,8 @@
 6. LTP 原始 `testcases/bin` 约 2844 个文件且部分测例会遗留后台进程或修改
    系统时间；最终 runner 已解决官方脚本永久卡死（`cgroup_fj_proc`）、
    `kill(0)` 误杀 runner、后台进程累积 OOM（每 20 测例清理残留进程）和
-   `leapsec01` 附近 RCU stall/poweroff 挂起（跳过该测例），并将 LTP 单组
+   `leapsec01` 附近 RCU stall/poweroff 挂起与 QEMU 9.2.1 LoongArch 下
+   `crash01` 卡死 CPU0（跳过 `leapsec01*`/`crash01*`/`crash02*`），并将 LTP 单组
    超时压缩到 5 分钟以控制总运行时间，因此 LTP 仅为部分覆盖；如需完整 LTP
    回归建议单独放宽时限/内存并逐组运行。
 
@@ -193,11 +200,11 @@
    `make rebuild` 可复现、官方 pre-20250615 `/glibc`+`/musl` 测试根兼容、
    QEMU 9.2.1 轻量 8 组双架构双根通过、自动输出 END 与主动关机；这是最稳妥
    的提交状态。
-2. **可选：QEMU 9.2.1 下补跑完整重型组/整机 12 组**：当前仅在 QEMU 9.2.1
-   下验证轻量 8 组 × 双根；如果需要最高置信度，可在 QEMU 9.2.1 环境中用完整
-   `sdcard-rv.img`/`sdcard-la.img` 跑一遍（阶段式调度会先跑完双根轻量组，
-   再跑 unixbench/iozone/lmbench/ltp；expected 总时长约 1~1.5 小时/架构，
-   取决于环境），注意观察总时限压力。相关日志模板见 `docs/test-results.md`。
+2. **可选：QEMU 9.2.1 下再跑完整整机单次启动**：RISC-V 完整 24/24 组已在
+   QEMU 9.2.1 下跑完；LoongArch 22/24 组完整完成，LTP 两根已在加入
+   `crash01`/`crash02` 跳过规则后用 LTP-only 镜像复测通过。如需“单次启动完整
+   24/24”记录，可在最终内核上再跑一次完整 LoongArch 镜像（约 1 小时，主要耗时
+   unixbench/iozone/lmbench），非必需。
 3. **可选：处理官方库/评测脚本兼容（通常不建议投入）**：
    - glibc locale 可少量增加 libctest 通过项，但无法让 glibc libctest 全绿，
      且会增加 initramfs 体积；

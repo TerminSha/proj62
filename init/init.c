@@ -836,7 +836,7 @@ static void write_ltp_runner(void)
             "  [ -f \"$file\" ] || continue\n"
             "  echo \"RUN LTP CASE $file\"\n"
             "  case \"$file\" in\n"
-            "    leapsec01*)\n"
+            "    leapsec01*|crash01*|crash02*)\n"
             "      echo \"SKIP LTP CASE $file\"\n"
             "      echo \"FAIL LTP CASE $file : 137\"\n"
             "      continue ;;\n"

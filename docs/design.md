@@ -327,8 +327,9 @@ asm-generic 系统调用号）：
       `/busybox timeout -s KILL 8 /busybox setsid` 在独立会话中限时运行，
       既避免 `kill(0, ...)` 等测例误杀 runner，也避免辅助程序挂死；每 20 个
       测例及结束时清理遗留的用户后台进程（保护 PID 1、worker 与 runner），
-      防止 2GB 客机被 LTP 用例累积进程 OOM；跳过 `leapsec01*` 以避免在
-      LoongArch SMP TCG 下触发 RCU stall/poweroff 挂起；输出仍为
+      防止 2GB 客机被 LTP 用例累积进程 OOM；跳过 `leapsec01*` 以及
+      `crash01*`/`crash02*`，避免触发 RCU stall/poweroff 挂起或 QEMU 9.2.1
+      LoongArch TCG 下 CPU0 卡死；输出仍为
       `RUN LTP CASE ...`/`FAIL LTP CASE ...`，使 LTP 可以继续遍历测试文件。
 
 21. **评测总时限与测试根顺序**

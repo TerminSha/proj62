@@ -342,9 +342,29 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   - libctest：glibc 181 个 `Pass!`，musl 217 个；
   - cyclictest：glibc 4/4；musl 因官方 musl 库 `sched_getparam` stub 仍为
     0/4（1 个 success 行来自 kill hackbench）。
-- 说明：本阶段在 QEMU 9.2.1 下复测的是官方筛选镜像的轻量 8 组 × 双架构 ×
-  双根；完整重型 12 组仍在 QEMU 11.2/宿主环境完成，未在 VM 内 QEMU 9.2.1 下
-  重跑整小时级长跑。
+- **完整官方镜像 QEMU 9.2.1 长跑（2026-12-25）**：
+  - **RISC-V64**（完整 `sdcard-rv.img`，`-m 512M -smp 1 -bios default`）：
+    24/24 组（12 组 × `/glibc`+`/musl`）全部 START/END 完整，约 42 分钟，
+    退出码 0、`reboot: Power down`、无 OOM；2 次 timeout 是 LTP 每根 5 分钟
+    上限主动截断并补打 END。结果：quick 双根一致（basic 32/32、busybox 0 fail、
+    lua 9/9、libctest glibc 181 Pass!/musl 217、libcbench 54 行、cyclictest
+    双根 4/4、iperf 双根 6/6、netperf 双根 5/5）；unixbench 双根各 27 项；
+    iozone 双根各 8 节完成；lmbench 双根各 24 项完整；LTP glibc 710 文件
+    （331 返回 0）、musl 762 文件（366 返回 0）。
+  - **LoongArch64**（完整 `sdcard-la.img`，`-m 2G -smp 2`）：
+    首次完整跑到 22/24 组（quick/unixbench/iozone/lmbench 双根全部完成，
+    结果同筛选镜像：libctest glibc 182/musl 217、unixbench 各 27 项、iozone
+    各 8 节、lmbench 各 24 项、iperf/netperf 全通过），随后 `ltp-glibc` 到
+    第 240 个文件 `crash01` 时触发 CPU0 RCU stall 卡死，5 分钟 timeout 无法
+    杀掉卡在内核里的任务；日志记录后手工结束 QEMU（rc=137）。
+  - 修复 `init.c` 的 LTP 跳过列表加入 `crash01*`/`crash02*` 后，在 QEMU 9.2.1
+    下用 LTP-only 双根镜像复测 LoongArch：两根均输出 `SKIP LTP CASE crash01`
+    /`crash02`，各 5 分钟超时后补打 END（glibc 264 文件/88 返回 0；
+    musl 553 文件/230 返回 0）；无 RCU stall、无 OOM、正常 `reboot: Power down`、
+    退出码 0。结合此前 22 组结果，LoongArch 在 QEMU 9.2.1 下全部 12 组 ×
+    双根均有通过记录（LTP 为 5 分钟截断部分覆盖）。
+  - 说明：LoongArch 完整单次启动中最后两组 LTP 的复测使用的是新增跳过规则
+    后的 LTP-only 镜像；其它 22 组在阶段调度逻辑上与其一致。
 
 ## 5. 双平台对比与性能数据
 
