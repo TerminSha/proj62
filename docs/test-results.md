@@ -306,12 +306,13 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   伪 LTP 测例 + `leapsec01` + `z_check`。最终 runner 在第 20 个测例后执行清理，
   `z_check` 输出 `NO_LEFTOVER`；`leapsec01` 输出 `SKIP LTP CASE` 且未执行；
   END 完整、正常关机。LoongArch 另跳过 `crash01*`/`crash02*`，RISC-V 保留
-  这两个 crash 测例执行（QEMU 9.2.1 完整 RV 长跑已验证可正常通过）。
+  这两个 crash 测例执行（最终内核 QEMU 9.2.1 完整 RV 长跑已实测双根均返回 0）。
 - **官方筛选镜像最终内核实测（双架构）**：采用阶段式调度复跑轻量 8 组 ×
   `/glibc`+`/musl`，RISC-V 与 LoongArch 均退出码 0、`reboot: Power down`：
   basic 32/32 程序运行；busybox 0 fail；lua 9/9；libctest glibc 181/182 个
   `Pass!`、musl 217 个；libcbench 54 行；cyclictest glibc 4/4、RISC-V musl
-  4/4、LoongArch musl 因官方 stub 为 0/4；iperf 6/6；netperf 5/5 且无警告。
+  4/4（LoongArch musl 在修补 stub 前记录为 0/4，修补后见 4.5 节）；iperf 6/6；
+  netperf 5/5 且无警告。
 - **官方镜像真实 LTP 5 分钟超时实测（最终内核，过滤仅保留 `/glibc/ltp`）**：
   - RISC-V：执行 554 个文件（246 个返回 0），300s 超时后 init 杀进程组并补打
     `END ltp-glibc`，无 OOM，正常 `reboot: Power down`，退出码 0；
@@ -344,29 +345,35 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   - libctest：glibc 181 个 `Pass!`，musl 217 个；
   - cyclictest：glibc 4/4；musl 在 init 修补官方 libc stub 后（最终内核复测）
     也 4/4 通过；此前未修补记录为 0/4。
-- **完整官方镜像 QEMU 9.2.1 长跑（2026-12-25）**：
-  - **RISC-V64**（完整 `sdcard-rv.img`，`-m 512M -smp 1 -bios default`）：
-    24/24 组（12 组 × `/glibc`+`/musl`）全部 START/END 完整，约 42 分钟，
-    退出码 0、`reboot: Power down`、无 OOM；2 次 timeout 是 LTP 每根 5 分钟
-    上限主动截断并补打 END。结果：quick 双根一致（basic 32/32、busybox 0 fail、
-    lua 9/9、libctest glibc 181 Pass!/musl 217、libcbench 54 行、cyclictest
-    双根 4/4、iperf 双根 6/6、netperf 双根 5/5）；unixbench 双根各 27 项；
-    iozone 双根各 8 节完成；lmbench 双根各 24 项完整；LTP glibc 710 文件
-    （331 返回 0）、musl 762 文件（366 返回 0）。
-  - **LoongArch64**（完整 `sdcard-la.img`，`-m 2G -smp 2`）：
-    首次完整跑到 22/24 组（quick/unixbench/iozone/lmbench 双根全部完成，
-    结果同筛选镜像：libctest glibc 182/musl 217、unixbench 各 27 项、iozone
-    各 8 节、lmbench 各 24 项、iperf/netperf 全通过），随后 `ltp-glibc` 到
-    第 240 个文件 `crash01` 时触发 CPU0 RCU stall 卡死，5 分钟 timeout 无法
-    杀掉卡在内核里的任务；日志记录后手工结束 QEMU（rc=137）。
-  - 修复 `init.c` 的 LTP 跳过列表加入 `crash01*`/`crash02*` 后，在 QEMU 9.2.1
-    下用 LTP-only 双根镜像复测 LoongArch：两根均输出 `SKIP LTP CASE crash01`
-    /`crash02`，各 5 分钟超时后补打 END（glibc 264 文件/88 返回 0；
-    musl 553 文件/230 返回 0）；无 RCU stall、无 OOM、正常 `reboot: Power down`、
-    退出码 0。结合此前 22 组结果，LoongArch 在 QEMU 9.2.1 下全部 12 组 ×
-    双根均有通过记录（LTP 为 5 分钟截断部分覆盖）。
-  - 说明：LoongArch 完整单次启动中最后两组 LTP 的复测使用的是新增跳过规则
-    后的 LTP-only 镜像；其它 22 组在阶段调度逻辑上与其一致。
+- **完整官方镜像 QEMU 9.2.1 最终全量验证（最终内核 `3e1fe75`，2026-12-25）**：
+  - 双架构完整官方镜像 `sdcard-rv.img` / `sdcard-la.img` 并发各启动一次，
+    每个 QEMU 均加 `timeout 7200` 保护；均一次启动完成全部 24/24 组
+    （12 组 × `/glibc`+`/musl`）、所有 START/END 完整、退出码 0、
+    `reboot: Power down`、无 OOM、无 RCU stall；LTP 每根 5 分钟上限主动
+    截断后由 init 补打 END 标记（共 4 次 `[init] timeout, killing
+    ltp_testcode.sh`）。
+  - **RISC-V64**（`-m 512M -smp 1 -bios default`）：耗时 48 分 05 秒。
+    quick 双根一致：basic 32/32、busybox 0 fail、lua 9/9、libctest glibc
+    181 Pass!/musl 217、libcbench 54 行、cyclictest 双根 4/4、iperf 双根
+    6/6、netperf 双根 5/5；unixbench 双根各 27 项；iozone 双根各 8 节完成；
+    lmbench 双根各 24 项完整；LTP glibc 702 个测例（326 返回 0）、musl
+    780 个（377 返回 0），`crash01`/`crash02` 双根均实际执行并返回 0。
+  - **LoongArch64**（`-m 2G -smp 2`）：耗时 39 分 02 秒。
+    quick 双根一致：basic 32/32、busybox 0 fail、lua 9/9、libctest glibc
+    182 Pass!/musl 217、libcbench 54 行、cyclictest 双根 4/4（musl stub
+    补丁生效）、iperf 双根 6/6、netperf 双根 5/5；unixbench 双根各 27 项；
+    iozone 双根各 8 节完成；lmbench 双根各 24 项完整；LTP glibc 287 个测例
+    （94 返回 0）、musl 553 个（229 返回 0），两根均输出 `SKIP LTP CASE
+    crash01`/`crash02` 后继续执行后续测例。
+  - 日志：VM 内 `~/full-rv-final.log`、`~/full-la-final.log`，宿主副本
+    `/var/tmp/opencode-work/full-rv-final.log`、
+    `/var/tmp/opencode-work/full-la-final.log`。
+- **历史修复记录（早期构建）**：早期 RISC-V 完整 24/24 组在约 42 分钟内跑完
+  （当时两根均跳过 `crash01`/`crash02`）；LoongArch 首次完整跑到 22/24 组后
+  在 `ltp-glibc` 第 240 个文件 `crash01` 触发 CPU0 RCU stall 卡死，手工结束
+  QEMU（rc=137）。随后将 `crash01*`/`crash02*` 改为仅 LoongArch 跳过，并用
+  LTP-only 双根镜像复测通过（glibc 264/88、musl 553/230）；最终内核的双架构
+  单次启动完整 24/24 验证见上。
 
 ## 5. 双平台对比与性能数据
 

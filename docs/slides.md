@@ -17,7 +17,7 @@
 - chroot、最小 /etc 与 /bin、busybox applet 安装、loopback + 非回环接口 IPv4 配置
 - 递归修正脚本权限/补 shebang；内嵌 libgcc_s；补 musl/glibc 加载器链接与 musl basic 所需 glibc 库
 - 自动发现测试根（根目录或官方 `/musl`、`/glibc` 子目录），按阶段跨根执行：双根先跑完轻量 8 组，再依次 unixbench/iozone/lmbench/ltp
-- LTP 使用限时 runner（避免辅助程序 cgroup_fj_proc 卡死），每 20 个测例清理残留进程并跳过 leapsec01
+- LTP 使用限时 runner（避免辅助程序 cgroup_fj_proc 卡死），每 20 个测例清理残留进程并跳过 leapsec01（LoongArch 另跳过 crash01/crash02）
 - pipe 实时转发输出、检测 END 标记、按组超时、进程组清理、失败补打 END
 - 结束时 poweroff / restart，保证 QEMU 自动退出
 
@@ -34,16 +34,19 @@
 - 官方镜像兼容 -> chmod/shebang、libgcc_s、musl/glibc 加载器与 `/dev/shm`
 - netperf AI_ADDRCONFIG -> 为非 loopback 网卡配置 IPv4
 - LTP 官方 runner 执行辅助程序 cgroup_fj_proc 挂死 -> 重写等价 runner 并限时
+- LoongArch musl libc sched_* ENOSYS stub -> init 精确签名校验后替换为直接 syscall 包装（cyclictest 0/4 -> 4/4）
 
 ## 5. 验证结果
 - 双架构均为 ELF 格式；QEMU 9.2.1 官方参数启动成功；Docker 容器内可完整重建
 - 官方 pre-20250615 镜像（`/glibc` + `/musl`）双架构全流程验证：
   - basic 32/32 测例执行（glibc/musl 均无 not found）；lua 9/9；iperf 6/6；
-    netperf 5/5；cyclictest glibc 4/4（LoongArch musl 因官方 musl stub 失败）
-  - libctest：glibc 181/220，musl 217/220（双架构一致）
+    netperf 5/5；cyclictest 双架构 × 双根均 4/4（含 LoongArch musl stub 修复）
+  - libctest：glibc 181~182/220，musl 217/220（双架构一致）
   - libcbench 全部 22 项完成；unixbench 27 项完成；iozone 8 节 20 项得分约 38-39
   - lmbench 四组（双架构×glibc/musl）均完整输出 24 项指标；LTP 限时 runner
-    解决官方脚本卡死/误杀问题并持续运行记录（2GB/20 分钟限制下为部分覆盖）
+    解决官方脚本卡死/误杀问题并持续运行记录（每根 5 分钟上限，部分覆盖）
+  - QEMU 9.2.1 完整官方镜像单次启动全量验证：RISC-V 与 LoongArch 均
+    24/24 组完成（约 48/39 分钟），退出码 0、自动 poweroff、无 OOM/RCU stall
 - 源码可从 `kernel/linux-6.12.123.tar.xz.part*` 分卷（`cat` 合并后即完整 tar.xz） 经 `make rebuild` 完整复现
 
 ## 6. 后续可改进

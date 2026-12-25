@@ -117,19 +117,33 @@
     libctest glibc 181 / musl 217、libcbench 54 行、cyclictest glibc 4/4 /
     musl 4/4（最终修补 stub 后复测）、iperf 6/6、netperf 5/5；
   - 两组均退出码 0、`reboot: Power down`。
-  - 后续已在 QEMU 9.2.1 下用完整官方镜像验证：RISC-V 完整 24/24 组全部完成
-    （约 42 分钟，退出码 0、poweroff、无 OOM；LTP 两根 5 分钟截断 END）；
-    LoongArch 完整跑完 22/24 组后 `ltp-glibc` 在 `crash01` 触发 CPU0 RCU stall；
-    在 LTP runner 跳过 `crash01*`/`crash02*` 后，用 LTP-only 双根镜像复测
-    LoongArch 两根 LTP 均正常跳测、5 分钟超时补 END、无 stall/OOM、退出码 0
-    （详见 `docs/test-results.md` 4.5 节）。
+  - **最终内核完整官方镜像全量验证（2026-12-25，QEMU 9.2.1）**：双架构完整
+    官方镜像 `sdcard-rv.img`/`sdcard-la.img` 各单次启动并加 `timeout 7200`
+    保护，均 24/24 组 START/END 完整、退出码 0、`reboot: Power down`、
+    无 OOM/RCU stall，LTP 每根 5 分钟截断后补打 END（详见
+    `docs/test-results.md` 4.5 节）：
+    - RISC-V64（`-m 512M -smp 1 -bios default`，48 分 05 秒）：quick 双根
+      全部通过（libctest glibc 181/musl 217，cyclictest 双根 4/4），
+      unixbench 27 项×2、iozone 8 节×2、lmbench 24 项×2；LTP glibc 702
+      个测例（326 返回 0）、musl 780 个（377 返回 0）；`crash01`/`crash02`
+      双根均实际执行并返回 0；
+    - LoongArch64（`-m 2G -smp 2`，39 分 02 秒）：quick 双根全部通过
+      （libctest glibc 182/musl 217，cyclictest 双根 4/4，musl stub 补丁
+      生效），unixbench 27 项×2、iozone 8 节×2、lmbench 24 项×2；LTP glibc
+      287 个测例（94 返回 0）、musl 553 个（229 返回 0）；两根均跳过
+      `crash01`/`crash02` 后继续执行。
+  - 历史记录：早期 RISC-V 完整跑完 24/24 组（当时跳过 crash 测例）；
+    LoongArch 首次完整跑到 22/24 组后在 `ltp-glibc` 第 240 个文件
+    `crash01` 触发 CPU0 RCU stall 卡死（rc=137），改为仅 LoongArch 跳过
+    `crash01*`/`crash02*` 后 LTP-only 双根复测通过，最终内核已完成上述
+    双架构单次启动 24/24 验证。
 - **最终内核验证范围说明**：
   - 已实际验证：合成镜像阶段顺序、LTP 残留清理/`leapsec01` 跳过、官方筛选
-    镜像轻量 8 组（双架构 × 双根）、LTP 5 分钟上限真实短跑（RV 554 文件、
-    LA 260 文件，均超时补 END、无 OOM、正常关机）、iperf-only 最终内核
-    双架构双根 6/6；
-  - 重型组完整结果（unixbench/iozone/lmbench）来自阶段调度改动前的同一内核
-    逻辑构建在 QEMU 11.2 下跑完；
+    镜像轻量 8 组（双架构 × 双根）、QEMU 9.2.1 下完整官方镜像 24/24 组单次
+    启动（双架构，含 unixbench/iozone/lmbench 重型组全量完成）、LTP 5 分钟
+    上限真实运行（最终完整长跑 RV glibc 702/musl 780 个测例，LA glibc
+    287/musl 553 个测例，均超时补 END、无 OOM、正常关机）、iperf-only 最终
+    内核双架构双根 6/6；
   - LTP 不是全量通过，是 5 分钟截断的部分覆盖。
 
 ## 2.1 官方镜像/用户态库/评测脚本问题汇总（不是本内核能修的）
@@ -205,32 +219,30 @@
    `make rebuild` 可复现、官方 pre-20250615 `/glibc`+`/musl` 测试根兼容、
    QEMU 9.2.1 轻量 8 组双架构双根通过、自动输出 END 与主动关机；这是最稳妥
    的提交状态。
-2. **可选：QEMU 9.2.1 下再跑完整整机单次启动**：RISC-V 完整 24/24 组已在
-   QEMU 9.2.1 下跑完；LoongArch 22/24 组完整完成，LTP 两根已在加入
-   `crash01`/`crash02` 跳过规则后用 LTP-only 镜像复测通过。如需“单次启动完整
-   24/24”记录，可在最终内核上再跑一次完整 LoongArch 镜像（约 1 小时，主要耗时
-   unixbench/iozone/lmbench），非必需。
+2. **已完成：QEMU 9.2.1 下完整整机单次启动验证**：最终内核（`3e1fe75`）已在
+   QEMU 9.2.1 下用完整官方镜像分别单次启动跑完 RISC-V 与 LoongArch 的
+   24/24 组（耗时约 48/39 分钟，退出码 0、`reboot: Power down`、无 OOM/
+   RCU stall），结果见 `docs/test-results.md` 4.5 节。
 3. **可选：处理官方库/评测脚本兼容（通常不建议投入）**：
    - glibc locale 可少量增加 libctest 通过项，但无法让 glibc libctest 全绿，
      且会增加 initramfs 体积；
-   - LoongArch musl cyclictest 可写用户态 shim/替换 libc 绕过 stub，但改动
-     官方运行环境、风险高，不建议为 4 分冒回归风险；
+   - LoongArch musl cyclictest 已由 init 对官方 libc 的精确签名补丁修复
+     （0/4 -> 4/4），无需再做 shim；
    - LTP 可放宽超时/打开更多内核配置以提高覆盖，但会拉长总时间并可能触发
      平台总超时；当前 5 分钟上限 + 清理/跳过策略是稳妥取舍。
 4. **已修复但请复查的点**：iperf 就绪等待（最终内核 6/6 已验证）、
    跨测试根阶段式调度、LTP 清理/跳过逻辑；改动集中在 `init/init.c`。
-5. **Git 状态提示**：截至本文更新时，远程 `main` 为 `4d5c4b8`，本地还有
-   `add4566`（iperf 加固）和 `c1407a2`（QEMU 9.2.1 验证文档）等提交尚未
-   推送；如尚未推送请先完成推送/确认远程代码。最终仍需补 PPT/PDF、演示
-   视频和平台提交材料（不在本轮范围内）。
+5. **Git 状态提示**：用户已推送代码修复提交 `3e1fe75`；其后仅追加了记录
+   QEMU 9.2.1 最终全量验证结果的文档更新（如有未推送提交，以
+   `git status`/`git log origin/main..HEAD` 为准，请先推送/确认远程代码）。
+   最终仍需补 PPT/PDF、演示视频和平台提交材料（不在本轮范围内）。
 
 ## 4. 尚未完成事项（非赛事材料部分基本完成）
 
 - 按赛事要求制作并提交汇报幻灯片（PPT/PDF）与作品演示视频（本轮范围外，尚缺）；
 - 按赛事平台要求完成最终提交表/仓库链接确认（远程分支 `main`）；
-- 可选：QEMU 9.2.1 下完整重型 12 组长跑（当前已验证 QEMU 9.2.1 轻量 8 组 ×
-  双根，以及 QEMU 11.2 下重型组完整结果）；
-- 本地未推送提交（以 `git status`/`git log origin/main..HEAD` 为准）需统一推送；
+- 本地未推送提交（当前可能仅有最终全量验证文档更新，以 `git status`/
+  `git log origin/main..HEAD` 为准）需统一推送；
 - 临时 VM/官方镜像/日志清理与环境恢复见宿主机
   `/home/Azure/EXPERIMENT_SYSTEM_CHANGES.md`（不属于仓库提交内容）。
 

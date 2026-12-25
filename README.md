@@ -145,7 +145,9 @@ qemu-system-loongarch64 -kernel kernel-la -m 2G -nographic -smp 2 \
    LoongArch 的 `/lib64/ld-musl-loongarch-lp64d.so.1`）动态加载器兼容链接；
    官方 pre-20250615 musl 镜像中的 basic 测试实际是 glibc 动态程序，init 会
    从同盘 `/glibc/lib` 复制 loader/libc/libm 到 musl 根使其可运行；同时内嵌
-   `libgcc_s.so.1` 解决官方镜像缺少 pthread_cancel 运行库的问题；PID 1 自身
+   `libgcc_s.so.1` 解决官方镜像缺少 pthread_cancel 运行库的问题；对官方
+   LoongArch musl `libc.so` 中 4 个 sched_* ENOSYS stub 做精确签名校验后
+   替换为直接 syscall 包装，修复 musl cyclictest（0/4 -> 4/4）；PID 1 自身
    留在 chroot 外，从而可以在一次启动中依次运行 `/musl` 和 `/glibc` 两套测试；
 4. 在 worker 的 chroot 内挂载 proc/sys/devtmpfs/tmpfs/devpts（在挂载
    devtmpfs 后重新创建 `/dev/shm`、`/dev/pts` 并挂载 tmpfs/devpts），执行
