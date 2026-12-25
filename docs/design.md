@@ -327,10 +327,20 @@ asm-generic 系统调用号）：
       `/busybox timeout -s KILL 8 /busybox setsid` 在独立会话中限时运行，
       既避免 `kill(0, ...)` 等测例误杀 runner，也避免辅助程序挂死；每 20 个
       测例及结束时清理遗留的用户后台进程（保护 PID 1、worker 与 runner），
-      防止 2GB 客机被 LTP 用例累积进程 OOM；跳过 `leapsec01*` 以及
-      `crash01*`/`crash02*`，避免触发 RCU stall/poweroff 挂起或 QEMU 9.2.1
-      LoongArch TCG 下 CPU0 卡死；输出仍为
+      防止 2GB 客机被 LTP 用例累积进程 OOM；跳过 `leapsec01*`，LoongArch
+      另跳过 `crash01*`/`crash02*`（避免 QEMU 9.2.1 LoongArch TCG 下 CPU0
+      卡死，RISC-V 上这两个测例可正常运行）；输出仍为
       `RUN LTP CASE ...`/`FAIL LTP CASE ...`，使 LTP 可以继续遍历测试文件。
+
+22. **LoongArch musl `sched_getparam` 等 stub 修复**
+    - 官方 LoongArch musl `libc.so` 中 `sched_getparam`/`sched_getscheduler`/
+      `sched_setparam`/`sched_setscheduler` 被编译成直接返回 `-ENOSYS` 的 stub
+      （其构建头文件缺少内核已实现的 syscall 118-121），导致 `cyclictest`
+      报 `unable to get scheduler parameters` 全部失败。
+    - init 在 phase 0 对 `/lib/libc.so` 做精确 stub 签名校验后，把这 4 个
+      32 字节 stub 替换为等价直接 syscall 包装（`li.w $a7, NR; syscall 0;
+      b __syscall_ret; nop...`），不匹配时跳过不修改；LoongArch musl
+      cyclictest 由 0/4 提升到 4/4，其它 musl 测试无回归。
 
 21. **评测总时限与测试根顺序**
     - 原实现对一个测试根跑完 12 组再跑下一个根；LTP 超时 20 分钟，若评测

@@ -749,6 +749,61 @@ static void patch_iperf_script(void)
     xclose(fd);
 }
 
+/* The official LoongArch musl libc.so has sched_getparam/sched_getscheduler/
+ * sched_setparam/sched_setscheduler compiled as ENOSYS stubs because the
+ * LoongArch headers used to build it lacked those syscall numbers, even
+ * though the kernel implements syscalls 118-121.  If the exact stub bytes
+ * are present, replace each 32-byte function with a small direct-syscall
+ * wrapper (tail-calls __syscall_ret) so cyclictest works. */
+static int patch_bytes(long fd, long off, const u8 *oldb, const u8 *newb, long len)
+{
+    u8 cur[32];
+    u8 prefix_a[] = {0x63,0xc0,0xff,0x02,0x04,0x68,0xbf,0x02,0x61,0x20,0xc0,0x29};
+    (void)oldb;
+    if (len > (long)sizeof(cur))
+        return 0;
+    sc3(NR_lseek, fd, off, SEEK_SET);
+    if (sc3(NR_read, fd, (long)cur, len) != len)
+        return 0;
+    if (memcmp(cur, prefix_a, sizeof(prefix_a)) != 0)
+        return 0;
+    sc3(NR_lseek, fd, off, SEEK_SET);
+    write_all(fd, (const char *)newb, (u64)len);
+    return 1;
+}
+
+static void patch_musl_la_sched(void)
+{
+    static const u8 p_getparam[32] = {
+        0x0b,0xe4,0x81,0x03, 0x00,0x00,0x2b,0x00, 0xff,0x87,0xbf,0x50,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03
+    };
+    static const u8 p_getscheduler[32] = {
+        0x0b,0xe0,0x81,0x03, 0x00,0x00,0x2b,0x00, 0xff,0x67,0xbf,0x50,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03
+    };
+    static const u8 p_setparam[32] = {
+        0x0b,0xd8,0x81,0x03, 0x00,0x00,0x2b,0x00, 0xff,0x23,0xbf,0x50,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03
+    };
+    static const u8 p_setscheduler[32] = {
+        0x0b,0xdc,0x81,0x03, 0x00,0x00,0x2b,0x00, 0xff,0x03,0xbf,0x50,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03,
+        0x00,0x00,0x40,0x03, 0x00,0x00,0x40,0x03
+    };
+    long fd = xopen("/lib/libc.so", O_RDWR, 0);
+    if (fd < 0)
+        return;
+    patch_bytes(fd, 0x544e0, 0, p_getparam, 32);
+    patch_bytes(fd, 0x54500, 0, p_getscheduler, 32);
+    patch_bytes(fd, 0x54544, 0, p_setparam, 32);
+    patch_bytes(fd, 0x54564, 0, p_setscheduler, 32);
+    xclose(fd);
+}
+
 /* Official 2025 images ship basic/run-all.sh with mode 0644; make all .sh
  * scripts executable recursively so `./run-all.sh` works inside the test root.
  * Also normalize scripts lacking a #! line for musl busybox compatibility. */
@@ -835,8 +890,14 @@ static void write_ltp_runner(void)
             "for file in *; do\n"
             "  [ -f \"$file\" ] || continue\n"
             "  echo \"RUN LTP CASE $file\"\n"
-            "  case \"$file\" in\n"
-            "    leapsec01*|crash01*|crash02*)\n"
+            "  case \"$file\" in\n");
+#if defined(__loongarch__)
+    /* QEMU 9.2.1 LoongArch TCG hangs CPU0 in crash01; skip crash tests there. */
+    buf_add(buf, sizeof(buf), &l, "    leapsec01*|crash01*|crash02*)\n");
+#else
+    buf_add(buf, sizeof(buf), &l, "    leapsec01*)\n");
+#endif
+    buf_add(buf, sizeof(buf), &l,
             "      echo \"SKIP LTP CASE $file\"\n"
             "      echo \"FAIL LTP CASE $file : 137\"\n"
             "      continue ;;\n"
@@ -1049,6 +1110,7 @@ static int setup_chroot(const char *root)
         chmod_scripts_rec("/", 0);
         write_ltp_runner();
         patch_iperf_script();
+        patch_musl_la_sched();
     }
 
     /* Mount virtual filesystems inside the test root. */

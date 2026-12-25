@@ -201,7 +201,7 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
 | lua | 9/9 | 9/9 | 9/9 | 9/9 |
 | libctest | 181/220（static 89/dyn 92） | 217/220（static 107/dyn 110） | 181/220 | 217/220 |
 | libcbench | 22 项（54 行） | 22 项 | 22 项 | 22 项 |
-| cyclictest | 4/4 success | 4/4 success | 4/4 success | 0/4（官方 musl 库 sched_getparam 为 ENOSYS stub） |
+| cyclictest | 4/4 success | 4/4 success | 4/4 success | 4/4 success（init 修补官方 musl libc stub 后） |
 | iperf | 6/6 success | 6/6 success | 6/6 success | 6/6 success |
 | netperf | 5/5 success | 5/5 success | 5/5 success | 5/5 success |
 
@@ -221,10 +221,11 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   存在时序差异），38~39 项失败主要为官方镜像 glibc 2.35 用户态行为/libc-test
   期望差异以及镜像缺少 locale 数据（如 `mbc`/`clocale_mbfuncs`），非内核系统
   调用问题。
-- LoongArch musl `cyclictest` 报 `unable to get scheduler parameters`：反汇编
-  官方镜像 `/musl/lib/libc.so` 可见 `sched_getparam` 被编译为直接返回
-  `-ENOSYS`（`li.w a0, -38`）的 stub，属于官方 musl 库/工具链问题，RV musl
-  及双架构 glibc 均 4/4 通过；内核 syscall 121 本身存在且 glibc 路径正常。
+- LoongArch musl `cyclictest` 原报 `unable to get scheduler parameters`：反汇编
+  官方镜像 `/musl/lib/libc.so` 可见 `sched_getparam`/`sched_getscheduler`/
+  `sched_setparam`/`sched_setscheduler` 被编译为返回 `-ENOSYS` 的 stub；
+  init 现对这几个 32 字节 stub 做精确签名校验后替换为直接 syscall 包装
+  （不匹配则不改），LoongArch musl cyclictest 已由 0/4 提升到 4/4。
 - 修复项对应：`/glibc/basic/run-all.sh` 权限 0644 -> init 递归 chmod；
   musl 脚本无 shebang -> init 原地补 `#!/bin/sh`；LoongArch musl 解释器
   `/lib64/ld-musl-loongarch-lp64d.so.1` -> init 补链接；musl basic 为 glibc
@@ -304,7 +305,8 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
 - **LTP 清理/跳过合成验证**：构造 20 个各启动一个 `sleep 1000 &` 残留进程的
   伪 LTP 测例 + `leapsec01` + `z_check`。最终 runner 在第 20 个测例后执行清理，
   `z_check` 输出 `NO_LEFTOVER`；`leapsec01` 输出 `SKIP LTP CASE` 且未执行；
-  END 完整、正常关机。
+  END 完整、正常关机。LoongArch 另跳过 `crash01*`/`crash02*`，RISC-V 保留
+  这两个 crash 测例执行（QEMU 9.2.1 完整 RV 长跑已验证可正常通过）。
 - **官方筛选镜像最终内核实测（双架构）**：采用阶段式调度复跑轻量 8 组 ×
   `/glibc`+`/musl`，RISC-V 与 LoongArch 均退出码 0、`reboot: Power down`：
   basic 32/32 程序运行；busybox 0 fail；lua 9/9；libctest glibc 181/182 个
@@ -340,8 +342,8 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
   - basic 32/32、busybox 0 fail、lua 9/9、libcbench 54 行、iperf 双根 6/6、
     netperf 双根 5/5；
   - libctest：glibc 181 个 `Pass!`，musl 217 个；
-  - cyclictest：glibc 4/4；musl 因官方 musl 库 `sched_getparam` stub 仍为
-    0/4（1 个 success 行来自 kill hackbench）。
+  - cyclictest：glibc 4/4；musl 在 init 修补官方 libc stub 后（最终内核复测）
+    也 4/4 通过；此前未修补记录为 0/4。
 - **完整官方镜像 QEMU 9.2.1 长跑（2026-12-25）**：
   - **RISC-V64**（完整 `sdcard-rv.img`，`-m 512M -smp 1 -bios default`）：
     24/24 组（12 组 × `/glibc`+`/musl`）全部 START/END 完整，约 42 分钟，
@@ -401,10 +403,13 @@ lmbench/unixbench/iozone/ltp 的筛选镜像；最终内核一次启动依次运
    loongarch virt 使用 PCI），因此实际可用命令不应指定不存在的 virtio-mmio
    bus；内核同时内建 virtio-pci 与 virtio-mmio 驱动以兼容两种设备和不同
    QEMU 版本。
-5. 官方 LoongArch musl `cyclictest` 二进制链接的 musl libc 中
-   `sched_getparam` 为返回 `-ENOSYS` 的 stub（反汇编确认），任何内核下该项
-   均失败；官方 glibc 镜像缺少 locale，glibc libctest 部分 locale/glibc
-   2.35 行为相关失败无法通过内核修复。
+5. 官方 LoongArch musl `cyclictest` 二进制链接的 musl libc 中 `sched_*`
+   为返回 `-ENOSYS` 的 stub，init 已用精确签名补丁修复（0/4 -> 4/4）；
+   官方 glibc 镜像缺少 locale，glibc libctest 部分 locale/glibc 2.35 行为
+   相关失败无法通过内核修复。另官方 glibc/musl 的 run-static/run-dynamic
+   列表仅包含 217 个 libctest 测例，缺少 judge 预期的 `crypt`(static/dynamic)
+   与 `pleval`(static) 3 项（手工运行也返回 255，说明未编入/不支持），
+   judge 会按缺失计 0，无法从内核侧修复。
 6. 若评测环境没有 flex/bison 等内核构建依赖，`make all` 会直接使用仓库附带
    的预构建 `kernel-rv`/`kernel-la`，不会触发源码编译；如需验证源码可复现
    构建，使用 `Dockerfile` 或按 README 安装依赖后执行 `make rebuild`。

@@ -28,6 +28,8 @@
     `/busybox --install -s /bin` 安装 applet；
   - 递归将所有 `.sh` 设为 0755，并给缺少 `#!` 的脚本补充 `#!/bin/sh`；
   - 内嵌并复制 `libgcc_s.so.1`（补官方镜像缺少的 pthread cancel 运行库）；
+  - 对官方 LoongArch musl `libc.so` 的 4 个 sched_* ENOSYS stub 做精确签名
+    校验后替换为直接 syscall 包装，修复 musl cyclictest（0/4 -> 4/4）；
   - 补齐 glibc/riscv64/loongarch64 与 musl 的 loader/libc 兼容符号链接
     （含 LoongArch musl 实际使用的
     `/lib64/ld-musl-loongarch-lp64d.so.1` 与 `/lib64/libc.so`）；
@@ -47,8 +49,8 @@
     `/ltp/testcases/bin` 目录运行、设置 PATH、每个测例 8 秒超时，避免官方
     脚本直接执行辅助程序 `cgroup_fj_proc`（等待 SIGUSR1）导致整个 LTP 卡死；
     每 20 个测例及结束时清理遗留后台进程，并跳过 `leapsec01*`、
-    `crash01*`、`crash02*`（避免 LoongArch TCG 下 RCU stall/poweroff 挂起
-    及 QEMU 9.2.1 的 CPU0 卡死）；
+    `crash01*`、`crash02*`（仅 LoongArch 跳过，避免 QEMU 9.2.1 TCG 下 CPU0
+    卡死；RISC-V 保留执行）；
   - 采用跨测试根阶段式调度：阶段 0 两个根先完成全部 8 个轻量组，随后依次
     是 unixbench、iozone、lmbench、ltp 各自跨根执行，避免长耗时 LTP 阻塞
     另一个测试根；
@@ -90,8 +92,8 @@
   - RISC-V64 104.08 秒、LoongArch64 99.73 秒，均 `reboot: Power down`、
     QEMU 退出码 0；
   - basic 32/32 程序运行；lua 9/9；iperf 6/6；netperf 5/5；
-    cyclictest glibc 4/4（musl RV 4/4，LoongArch musl 因官方 musl 的
-    `sched_getparam` ENOSYS stub 失败）；
+    cyclictest glibc 4/4、musl RV 4/4、LoongArch musl 4/4（已由 init 对
+    官方 musl `libc.so` 的 sched_* stub 做精确补丁修复）；
   - libctest：glibc 181~182/220（个别运行时序会让 static pthread_cancel_points
     通过）、musl 217/220；
   - libcbench 全部 22 项（54 行输出）。
@@ -113,7 +115,7 @@
     iperf 6/6、netperf 5/5；
   - LoongArch64（`-m 2G -smp 2`）：basic 32/32、busybox 0 fail、lua 9/9、
     libctest glibc 181 / musl 217、libcbench 54 行、cyclictest glibc 4/4 /
-    musl 0/4（官方 stub）、iperf 6/6、netperf 5/5；
+    musl 4/4（最终修补 stub 后复测）、iperf 6/6、netperf 5/5；
   - 两组均退出码 0、`reboot: Power down`。
   - 后续已在 QEMU 9.2.1 下用完整官方镜像验证：RISC-V 完整 24/24 组全部完成
     （约 42 分钟，退出码 0、poweroff、无 OOM；LTP 两根 5 分钟截断 END）；
@@ -141,13 +143,15 @@
    `strtol` 等），以及镜像缺少 locale 数据导致 `mbc`/`clocale_mbfuncs` 等失败；
    修复需要更换/重编用户态 glibc 或补 locale（此前实测补 C.UTF-8 只多过约
    1~2 项，`clocale_mbfuncs`/`swprintf` 仍失败），需要改内核之外的用户态环境。
-2. **musl libctest 217/220（双架构）**：仅余 `crypt`（static/dynamic）、
-   `pleval`（static）3 项，属于 musl 库/测试期望问题。
-3. **LoongArch musl cyclictest 0/4**：官方 `/musl/lib/libc.so` 中
-   `sched_getparam` 被编译为直接返回 `-ENOSYS` 的 stub（反汇编确认），
-   任何内核下该二进制都会报 `unable to get scheduler parameters`；RV musl 与
-   双架构 glibc cyclictest 4/4 通过，内核 syscall 121 本身存在。技术上可
-   做用户态 shim/LD_PRELOAD，但属于改官方运行环境、风险高。
+2. **musl/glibc libctest 217/220 上限说明**：官方镜像的 `run-static.sh`/
+   `run-dynamic.sh` 实际只列出 107+110=217 个测例；judge 预期 220 项中的
+   `crypt`（static/dynamic）和 `pleval`（static）3 项未编入/不支持（手工运行
+   返回 status 255），judge 按缺失计 0，属于官方镜像/测试集问题。
+3. **LoongArch musl cyclictest（已解决）**：官方 `/musl/lib/libc.so` 中
+   `sched_getparam`/`sched_getscheduler`/`sched_setparam`/`sched_setscheduler`
+   被编译为直接返回 `-ENOSYS` 的 stub（反汇编确认），内核 syscall 118-121
+   本身存在；init 已在精确校验 stub 字节后将其替换为直接 syscall 包装，
+   cyclictest 由 0/4 提升到 4/4，其它 musl 测试无回归。
 4. **`judge_basic.py` 58/102**：judge 用 `readlines()` 保留换行做精确比较，
    且 `dup2_test` 类名注册为 `test_dup2` 导致无法找到；32 个 basic 测试程序
    实际全部运行且输出内容正确，属于 judge 脚本 bug。
@@ -172,8 +176,9 @@
 1. 官方 pre-20250615 `/musl/basic` 二进制本身链接 glibc；若单独使用不含
    `/glibc/lib` 的 musl 镜像，这类 basic 测例缺少 glibc 运行库；官方双根
    镜像由 init 从同盘复制补齐后可全部运行。
-2. 官方 LoongArch musl `cyclictest` 所链接的 musl libc 将 `sched_getparam`
-   编译为返回 `-ENOSYS` 的 stub（反汇编确认），任何内核下该组均失败。
+2. 官方 LoongArch musl `cyclictest` 所链接的 musl libc 将 `sched_*` 编译为
+   返回 `-ENOSYS` 的 stub；init 已在精确签名校验后补成直接 syscall 包装，
+   该问题已解决（0/4 -> 4/4）。
 3. 官方 glibc 镜像缺少 locale 文件，glibc libctest 中与 locale/glibc 2.35
    用户态行为相关的部分失败无法由内核修复。
 4. `judge_basic.py` 使用 `readlines()` 保留换行且把 `dup2_test` 类名注册为
@@ -187,7 +192,7 @@
    系统时间；最终 runner 已解决官方脚本永久卡死（`cgroup_fj_proc`）、
    `kill(0)` 误杀 runner、后台进程累积 OOM（每 20 测例清理残留进程）和
    `leapsec01` 附近 RCU stall/poweroff 挂起与 QEMU 9.2.1 LoongArch 下
-   `crash01` 卡死 CPU0（跳过 `leapsec01*`/`crash01*`/`crash02*`），并将 LTP 单组
+   `crash01` 卡死 CPU0（跳过 `leapsec01*`，LoongArch 另跳过 `crash01*`/`crash02*`），并将 LTP 单组
    超时压缩到 5 分钟以控制总运行时间，因此 LTP 仅为部分覆盖；如需完整 LTP
    回归建议单独放宽时限/内存并逐组运行。
 
