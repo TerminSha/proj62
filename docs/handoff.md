@@ -16,7 +16,7 @@
 - 仓库附带预构建的 `kernel-rv`/`kernel-la`，`make all` 可以直接通过；
   `make rebuild` 会从 `kernel/linux-6.12.123.tar.xz.part*` 分卷合并解压源码、
   自动按顺序应用 `kernel/patches/*.patch` 全部补丁并完整重建双架构内核
-  （已在 12 vCPU Ubuntu 24.04 虚拟机及 Docker 容器内实测通过）。
+  （已在临时 Ubuntu 24.04 虚拟机及 Docker 容器内实测通过）。
 - `init/init.c` 已完成：
   - 挂载 proc/sys/devtmpfs/tmpfs，自动发现 EXT4 测试盘（支持多块 virtio/scsi
     块设备并自动跳过不含脚本的可选 `disk.img`）；
@@ -80,9 +80,10 @@
 
 ## 2. 已实测通过的部分
 
-测试环境：隔离 Ubuntu 24.04 虚拟机（12 vCPU），QEMU 9.2.1（按官方仓库源码
-编译）与宿主 QEMU 11.2；测试镜像包括自建综合镜像及官方 pre-20250615
-`sdcard-rv.img` / `sdcard-la.img`（4GB EXT4，含 `/glibc`、`/musl` 两套根）。
+测试环境：临时 Ubuntu 24.04 虚拟机（10 vCPU / 10GB，已从官方仓库源码编译
+安装 QEMU 9.2.1 到 `~/tools/qemu-9.2.1`）及宿主 QEMU 11.2；测试镜像包括
+自建综合镜像及官方 pre-20250615 `sdcard-rv.img` / `sdcard-la.img`
+（4GB EXT4，含 `/glibc`、`/musl` 两套根）。
 
 - **官方镜像轻量 8 组（最终内核，双架构 × 双根，一次启动全部完成）**：
   - RISC-V64 104.08 秒、LoongArch64 99.73 秒，均 `reboot: Power down`、
@@ -90,7 +91,8 @@
   - basic 32/32 程序运行；lua 9/9；iperf 6/6；netperf 5/5；
     cyclictest glibc 4/4（musl RV 4/4，LoongArch musl 因官方 musl 的
     `sched_getparam` ENOSYS stub 失败）；
-  - libctest：glibc 181/220，musl 217/220（双架构一致）；
+  - libctest：glibc 181~182/220（个别运行时序会让 static pthread_cancel_points
+    通过）、musl 217/220；
   - libcbench 全部 22 项（54 行输出）。
 - **重型组**：unixbench 27 项（RV 481.1s / LA 480.4s，glibc）、iozone 8 节
   （RV 89.0s / LA 86.4s，judge 20 项得分约 38.8/39.3）、lmbench 四组均
@@ -104,7 +106,60 @@
 - **构建与 QEMU 9.2.1**：VM 内本地 `make rebuild` 与 Docker 容器内构建均成功，
   日志确认两个补丁均自动应用；临时 Ubuntu VM 内已从源码编译安装 QEMU 9.2.1，
   并在 QEMU 9.2.1 下复测双架构双根官方筛选镜像轻量 8 组全部通过（详见
-  `docs/test-results.md` 4.5 节）。
+  `docs/test-results.md` 4.5 节）：
+  - RISC-V64（`-m 512M -smp 1 -bios default`）：basic 32/32、busybox 0 fail、
+    lua 9/9、libctest glibc 181 / musl 217、libcbench 54 行、cyclictest 4/4、
+    iperf 6/6、netperf 5/5；
+  - LoongArch64（`-m 2G -smp 2`）：basic 32/32、busybox 0 fail、lua 9/9、
+    libctest glibc 181 / musl 217、libcbench 54 行、cyclictest glibc 4/4 /
+    musl 0/4（官方 stub）、iperf 6/6、netperf 5/5；
+  - 两组均退出码 0、`reboot: Power down`。**注意：QEMU 9.2.1 下只复测了
+    轻量 8 组 × 双根，完整重型 12 组未在 QEMU 9.2.1 下整小时重跑。**
+- **最终内核验证范围说明**：
+  - 已实际验证：合成镜像阶段顺序、LTP 残留清理/`leapsec01` 跳过、官方筛选
+    镜像轻量 8 组（双架构 × 双根）、LTP 5 分钟上限真实短跑（RV 554 文件、
+    LA 260 文件，均超时补 END、无 OOM、正常关机）、iperf-only 最终内核
+    双架构双根 6/6；
+  - 重型组完整结果（unixbench/iozone/lmbench）来自阶段调度改动前的同一内核
+    逻辑构建在 QEMU 11.2 下跑完；
+  - LTP 不是全量通过，是 5 分钟截断的部分覆盖。
+
+## 2.1 官方镜像/用户态库/评测脚本问题汇总（不是本内核能修的）
+
+> 以下失败均来自官方 pre-20250615 测试镜像中的用户态库、测试用例或 judge
+> 脚本；用同一官方镜像和 judge，参考 Linux 内核也会遇到。建议不要把这些
+> 当作内核缺陷继续追，除非官方评分明确要求特殊兼容处理。
+
+1. **glibc libctest 181~182/220（双架构）**：主要是官方镜像 glibc 2.35 的
+   用户态行为与 libc-test 期望不一致（`dn_expand`/`regex`/`strftime`/`scanf`/
+   `strtol` 等），以及镜像缺少 locale 数据导致 `mbc`/`clocale_mbfuncs` 等失败；
+   修复需要更换/重编用户态 glibc 或补 locale（此前实测补 C.UTF-8 只多过约
+   1~2 项，`clocale_mbfuncs`/`swprintf` 仍失败），需要改内核之外的用户态环境。
+2. **musl libctest 217/220（双架构）**：仅余 `crypt`（static/dynamic）、
+   `pleval`（static）3 项，属于 musl 库/测试期望问题。
+3. **LoongArch musl cyclictest 0/4**：官方 `/musl/lib/libc.so` 中
+   `sched_getparam` 被编译为直接返回 `-ENOSYS` 的 stub（反汇编确认），
+   任何内核下该二进制都会报 `unable to get scheduler parameters`；RV musl 与
+   双架构 glibc cyclictest 4/4 通过，内核 syscall 121 本身存在。技术上可
+   做用户态 shim/LD_PRELOAD，但属于改官方运行环境、风险高。
+4. **`judge_basic.py` 58/102**：judge 用 `readlines()` 保留换行做精确比较，
+   且 `dup2_test` 类名注册为 `test_dup2` 导致无法找到；32 个 basic 测试程序
+   实际全部运行且输出内容正确，属于 judge 脚本 bug。
+5. **busybox 54/55**：唯一失败 `busybox kill 10` 依赖 guest 内存在 PID 10；
+   另外 `du`/`find` 扫描动态 `/proc` 偶发一次竞态失败。属于测试环境/脚本
+   现象，非内核功能缺陷。
+6. **iperf 启动/重连竞态**：官方脚本 `iperf3 -s -D` 后立刻连接且 server 在
+   测试间可能短暂停止监听，高负载下偶发 `Connection refused`。已在最终 init
+   中对官方脚本注入端口 5001 就绪等待（server 启动后及每个 client 前），
+   最终内核 iperf-only 双架构双根均 6/6 通过。
+7. **LTP 部分覆盖**：官方 LTP `testcases/bin` 约 2844 个文件，包含大量依赖
+   本机未支持的 cgroup/namespace/helper 用例，且有测例会遗留后台进程/修改
+   系统时间。本项目的限时 runner 已修复官方脚本永久卡死
+   （`cgroup_fj_proc`）、`kill(0)` 误杀 runner、累积进程 OOM（每 20 测例
+   清理）和 `leapsec01` 引起的 RCU stall/poweroff 挂起；为控制评测总时长将
+   单组超时设为 5 分钟，因此只得到部分覆盖（glibc 短跑：RV 554 文件 /
+   LA 260 文件，均正常 END/关机）。如追求 LTP 覆盖可单独放宽时限/内存，
+   但会显著拉长总评测时间，需自行权衡。
 
 ## 3. 已知环境限制（非内核缺陷）
 
@@ -129,10 +184,43 @@
    超时压缩到 5 分钟以控制总运行时间，因此 LTP 仅为部分覆盖；如需完整 LTP
    回归建议单独放宽时限/内存并逐组运行。
 
-## 4. 尚未完成事项（仅赛事材料）
+## 3.1 给 GPT Astra / 后续开发者的说明（自行决定后续投入）
 
-- 按赛事要求制作并提交汇报幻灯片（PPT/PDF）与作品演示视频；
-- 按赛事平台要求完成最终提交表/仓库链接确认（远程分支 `main`）。
+当前代码、构建、快捷/标准测试与文档已基本完成，**以下可选事项请你根据时间、
+官方评分权重和实际评测环境自行决定是否继续做，不要求全做**：
+
+1. **直接以当前提交提交/评测**：当前内核已满足双架构 ELF、`make all` 预构建、
+   `make rebuild` 可复现、官方 pre-20250615 `/glibc`+`/musl` 测试根兼容、
+   QEMU 9.2.1 轻量 8 组双架构双根通过、自动输出 END 与主动关机；这是最稳妥
+   的提交状态。
+2. **可选：QEMU 9.2.1 下补跑完整重型组/整机 12 组**：当前仅在 QEMU 9.2.1
+   下验证轻量 8 组 × 双根；如果需要最高置信度，可在 QEMU 9.2.1 环境中用完整
+   `sdcard-rv.img`/`sdcard-la.img` 跑一遍（阶段式调度会先跑完双根轻量组，
+   再跑 unixbench/iozone/lmbench/ltp；expected 总时长约 1~1.5 小时/架构，
+   取决于环境），注意观察总时限压力。相关日志模板见 `docs/test-results.md`。
+3. **可选：处理官方库/评测脚本兼容（通常不建议投入）**：
+   - glibc locale 可少量增加 libctest 通过项，但无法让 glibc libctest 全绿，
+     且会增加 initramfs 体积；
+   - LoongArch musl cyclictest 可写用户态 shim/替换 libc 绕过 stub，但改动
+     官方运行环境、风险高，不建议为 4 分冒回归风险；
+   - LTP 可放宽超时/打开更多内核配置以提高覆盖，但会拉长总时间并可能触发
+     平台总超时；当前 5 分钟上限 + 清理/跳过策略是稳妥取舍。
+4. **已修复但请复查的点**：iperf 就绪等待（最终内核 6/6 已验证）、
+   跨测试根阶段式调度、LTP 清理/跳过逻辑；改动集中在 `init/init.c`。
+5. **Git 状态提示**：截至本文更新时，远程 `main` 为 `4d5c4b8`，本地还有
+   `add4566`（iperf 加固）和 `c1407a2`（QEMU 9.2.1 验证文档）等提交尚未
+   推送；如尚未推送请先完成推送/确认远程代码。最终仍需补 PPT/PDF、演示
+   视频和平台提交材料（不在本轮范围内）。
+
+## 4. 尚未完成事项（非赛事材料部分基本完成）
+
+- 按赛事要求制作并提交汇报幻灯片（PPT/PDF）与作品演示视频（本轮范围外，尚缺）；
+- 按赛事平台要求完成最终提交表/仓库链接确认（远程分支 `main`）；
+- 可选：QEMU 9.2.1 下完整重型 12 组长跑（当前已验证 QEMU 9.2.1 轻量 8 组 ×
+  双根，以及 QEMU 11.2 下重型组完整结果）；
+- 本地未推送提交（以 `git status`/`git log origin/main..HEAD` 为准）需统一推送；
+- 临时 VM/官方镜像/日志清理与环境恢复见宿主机
+  `/home/Azure/EXPERIMENT_SYSTEM_CHANGES.md`（不属于仓库提交内容）。
 
 ## 5. 快速上手命令
 
